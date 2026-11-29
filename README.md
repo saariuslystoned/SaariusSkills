@@ -34,6 +34,13 @@ repo-owned bindings and the local-only Python helpers.
   results against a stated acceptance rule. This consolidates the former
   `smoky-ci-performance` skill and preserves its capture helper and receipt
   compatibility.
+- [smoky-app-design](skills/smoky-app-design/SKILL.md): design, build, audit,
+  and verify Tactile Precision applications across Android Jetpack Compose
+  (including foldables and Material You), Web CSS (`light-dark()`), and CLI
+  surfaces with borderless tonal ladders (Obsidian Stone / Warm Alabaster),
+  Mineral Optical Triad accents with CIELCh harmonisation, dual-register
+  typography, `600.dp` adaptive layouts, two-tier Hardware HUDs, frictionless
+  OTP sheets, and stdlib design/Compose verification.
 - [smoky-character-studio](skills/smoky-character-studio/SKILL.md): bring a
   character, robot mascot, or agent persona to life through a 5-candidate
   GrillTrack funnel, a 3-sheet Master Identity Pack, `2x2` `#FF00FF` chroma-key

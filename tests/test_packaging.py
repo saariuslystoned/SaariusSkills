@@ -21,6 +21,7 @@ DINKUSKIT_LIVE_TEST_SKILL = ROOT / "skills" / "dinkuskit-live-test"
 DINKUS_SWEEP_SKILL = ROOT / "skills" / "dinkus-sweep"
 HARNESS2_SKILL = ROOT / "skills" / "harness2"
 PERFORMANCE_SKILL = ROOT / "skills" / "smoky-performance"
+APP_DESIGN_SKILL = ROOT / "skills" / "smoky-app-design"
 CHARACTER_STUDIO_SKILL = ROOT / "skills" / "smoky-character-studio"
 GITHUB_DESIGN_SKILL = ROOT / "skills" / "smoky-github-design"
 VIDEO_STUDIO_SKILL = ROOT / "skills" / "smoky-video-studio"
@@ -1473,6 +1474,112 @@ exit "$1"
         self.assertEqual(ebur["integrated_lufs"], -15.2)
         self.assertEqual(ebur["true_peak_dbfs"], -1.6)
         self.assertEqual(ebur["lra_lu"], 6.4)
+
+    def test_smoky_app_design_skill_is_packaged_and_clean_room(self) -> None:
+        import re
+
+        skill = (APP_DESIGN_SKILL / "SKILL.md").read_text(encoding="utf-8")
+        metadata = (APP_DESIGN_SKILL / "agents" / "openai.yaml").read_text(
+            encoding="utf-8"
+        )
+        helper = APP_DESIGN_SKILL / "scripts" / "verify_app_design.py"
+        cursor = json.loads(
+            (ROOT / ".cursor-plugin" / "plugin.json").read_text(encoding="utf-8")
+        )
+        self.assertLess(len(skill.splitlines()), 180)
+        self.assertIn("name: smoky-app-design\n", skill)
+        self.assertIn("$smoky-app-design", metadata)
+        self.assertIn("allow_implicit_invocation: true", metadata)
+        self.assertEqual(cursor["skills"].count("./skills/smoky-app-design/"), 1)
+        for manifest in (".codex-plugin/plugin.json", ".claude-plugin/plugin.json"):
+            roots = json.loads((ROOT / manifest).read_text(encoding="utf-8"))["skills"]
+            discovered = [
+                p.name
+                for root in roots
+                for p in (ROOT / root).iterdir()
+                if p.is_dir() and (p / "SKILL.md").is_file()
+            ]
+            self.assertEqual(discovered.count("smoky-app-design"), 1, manifest)
+        self.assertEqual(
+            (APP_DESIGN_SKILL / "LICENSE").read_bytes(),
+            (ROOT / "LICENSE").read_bytes(),
+        )
+        for catalog in ("README.md", "docs/portable-skills.md"):
+            self.assertIn(
+                "skills/smoky-app-design/SKILL.md",
+                (ROOT / catalog).read_text(encoding="utf-8"),
+            )
+
+        for ref_name in (
+            "ecosystem-design-tokens.md",
+            "android-compose-and-foldable-patterns.md",
+            "anti-slop-audit-and-hud-craft.md",
+        ):
+            self.assertTrue((APP_DESIGN_SKILL / "references" / ref_name).is_file(), ref_name)
+
+        tokens_ref = (
+            APP_DESIGN_SKILL / "references" / "ecosystem-design-tokens.md"
+        ).read_text(encoding="utf-8")
+        compose_ref = (
+            APP_DESIGN_SKILL / "references" / "android-compose-and-foldable-patterns.md"
+        ).read_text(encoding="utf-8")
+        audit_ref = (
+            APP_DESIGN_SKILL / "references" / "anti-slop-audit-and-hud-craft.md"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("Obsidian Stone", tokens_ref)
+        self.assertIn("Warm Alabaster", tokens_ref)
+        self.assertIn("CIELCh", tokens_ref)
+        self.assertIn("light-dark(", tokens_ref)
+        self.assertIn("UiModeManager", compose_ref)
+        self.assertIn("600.dp", compose_ref)
+        self.assertIn("ANIMATOR_DURATION_SCALE", compose_ref)
+        self.assertIn("Arrangement.SpaceBetween", compose_ref)
+        self.assertIn("Two-Tier Telemetry HUD", audit_ref)
+        self.assertIn("Edge.NONE", audit_ref)
+
+        for doc in APP_DESIGN_SKILL.rglob("*"):
+            if not doc.is_file() or "__pycache__" in doc.parts or doc.suffix == ".pyc":
+                continue
+            text = doc.read_text(encoding="utf-8")
+            self.assertNotIn("/Users/", text, str(doc))
+            self.assertNotIn("/home/", text, str(doc))
+            if doc.suffix == ".md":
+                for target in re.findall(r"\]\(([^)]+)\)", text):
+                    if "://" not in target and not target.startswith("#"):
+                        self.assertTrue(
+                            (doc.parent / target.split("#")[0]).is_file(),
+                            f"{doc}: {target}",
+                        )
+
+        self.assertTrue(helper.is_file())
+        self.assertTrue(helper.stat().st_mode & 0o111)
+
+        help_run = subprocess.run(
+            [sys.executable, str(helper), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_run.returncode, 0, help_run.stderr)
+        self.assertIn("--design", help_run.stdout)
+        self.assertIn("--compose-dir", help_run.stdout)
+
+        spec_run = subprocess.run(
+            [sys.executable, str(helper), "--spec", "--pretty"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(spec_run.returncode, 0, spec_run.stderr)
+        spec_payload = json.loads(spec_run.stdout)
+        self.assertEqual(spec_payload["schema"], "smoky-app-design.spec.v1")
+        self.assertEqual(
+            spec_payload["palettes"]["dark_obsidian_stone"]["background"], "#0E0F12"
+        )
+        self.assertEqual(
+            spec_payload["palettes"]["light_warm_alabaster"]["background"], "#F7F7F5"
+        )
 
 
 if __name__ == "__main__":
