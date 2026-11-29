@@ -1,0 +1,6 @@
+interface:
+  display_name: "Smoky App Design"
+  short_description: "Design and verify Tactile Precision apps across Android Compose, Web CSS, and CLI with borderless tonal surfaces, Mineral Optical Triad tokens, and anti-slop audits."
+  default_prompt: "Use $smoky-app-design to author DESIGN.md tokens, craft Tactile Precision Android/Web/CLI UI, and verify contrast and layout invariants."
+policy:
+  allow_implicit_invocation: true
