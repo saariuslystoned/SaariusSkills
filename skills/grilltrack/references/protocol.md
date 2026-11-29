@@ -142,6 +142,15 @@ Keep accepted choices applied while evaluating later choices. If the selected
 renderer cannot preserve them, choose a better renderer or disclose the
 limitation and stop.
 
+## Concurrent worktrees
+
+One `active`/`paused` track per worktree. To run a second cycle, create a
+separate isolated worktree/branch from the intended base (`origin/main` or a
+named stacked PR branch), declare `--target-file` claims there, and use
+`pause`/`resume` for bounce-back. `status` shows sibling tracks and fails the
+overlap guard when two live tracks claim the same file; `new` never
+overwrites a paused track in the same worktree.
+
 When a decision changes, preserve history and mark its transitive dependents
 `needs_reverification`. Unaffected work may continue. Affected work cannot
 support clean closeout until verified, superseded, or explicitly deferred.

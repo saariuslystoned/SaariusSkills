@@ -32,17 +32,23 @@ The ledger records:
 
 - `schema_version`, `track_id`, title, status, and timestamps;
 - current focus, cadence, confirmation, and summary;
+- `worktree` (`path`, `branch`, `base_ref`) and `claimed_files` for
+  concurrent-worktree visibility and the same-file overlap guard;
 - stable decision identifiers and dependency links;
 - accepted value, rationale, context, baseline, and candidate references;
 - implementation and verification references;
 - review reference, immutable source identity, result, classifications, and
   review history;
 - active pause reason, context-boundary artifact references, next safe action,
-  and last completed pause;
+  worktree/branch/PR/base resume-pointer metadata, and last completed pause;
 - delivery references recorded only after separate authorization;
 - lifecycle status and immutable transition history;
 - next-grill recommendation and alternatives;
 - closeout facts.
+
+`worktree` and `claimed_files` are optional for legacy ledgers; when present
+they are validated. `claimed_files` holds sorted, de-duplicated,
+project-relative POSIX paths declared with `--target-file`.
 
 Decision states are:
 
@@ -63,9 +69,10 @@ Typical sequence:
 
 ```bash
 python3 scripts/grilltrack_ledger.py --project "$ROOT" init \
-  --title "Product direction"
+  --title "Product direction" --target-file src/product.ts
 python3 scripts/grilltrack_ledger.py --project "$ROOT" focus \
-  --domain "product direction" --cadence sequential
+  --domain "product direction" --cadence sequential \
+  --target-file src/product.ts
 python3 scripts/grilltrack_ledger.py --project "$ROOT" propose \
   --id direction-001 --scope durable \
   --question "Who is this for?" --choice "Operators"
@@ -120,17 +127,39 @@ and `human_gate`. Recording `required_fix` marks the decision
 review bound to the new source identity.
 
 Use `pause` at a session boundary and attach each source-linked artifact needed
-to resume:
+to resume. Worktree/branch are auto-detected; `--worktree-path`, `--branch`,
+`--pr-ref`, and `--base-ref` override the detected values:
 
 ```bash
 python3 scripts/grilltrack_ledger.py --project "$ROOT" pause \
   --reason "Waiting for attended setup" \
   --next-safe-action "Resume verification after the sanitized receipt exists" \
-  --artifact-ref ".grilltrack/work/gates/setup.md"
+  --artifact-ref ".grilltrack/work/gates/setup.md" \
+  --pr-ref "PR 23"
 ```
 
+`pause` leaves the track `paused` (never `closed`), records the pause artifact
+with worktree path, branch, PR ref, and base ref plus the next safe action, and
+refreshes the live `worktree` projection. Chat-only bounce-back is not durable.
+
 Use `resume` when work naturally continues. It moves the active pause record to
-`last_pause` and records the new activation mechanism.
+`last_pause` (with `resumed_at`) and records the new activation mechanism. With
+`--output summary`, `resume` also emits a `resume` receipt naming the paused
+track ID, recorded worktree/branch/PR ref/base ref, next safe action, the
+current worktree/branch, and whether they match the record.
+
+Run `status` to discover sibling worktrees:
+
+```bash
+python3 scripts/grilltrack_ledger.py --project "$ROOT" status
+```
+
+`status` lists every Git worktree from `git worktree list --porcelain` with
+its ledger's track ID, status, title, and claimed files (read-only; sibling
+ledgers are never written), the current track's pause/last-pause, and
+`overlaps` naming each claimed file owned by an `active`/`paused` sibling
+track. Claiming an overlapping file with `--target-file` on `init`, `new`, or
+`focus` fails closed.
 
 Use `reopen` to revisit a prior decision; the tool marks transitive dependents
 for re-verification. The optional `--activation '$grilltrack'` records an
@@ -140,13 +169,16 @@ After closeout, start another track with:
 
 ```bash
 python3 scripts/grilltrack_ledger.py --project "$ROOT" new \
-  --title "Next product direction"
+  --title "Next product direction" --target-file src/next.ts
 ```
 
 `new` accepts only a valid closed predecessor. It snapshots the closed ledger
 and event log under `.grilltrack/archive/<track-id>/`, leaves curated proof in
 place so references remain valid, and records `predecessor_track_id` on the new
-active ledger. Existing archives are never overwritten.
+active ledger. Existing archives are never overwritten. When the current
+worktree already has an `active` or `paused` track, `new` fails closed without
+touching the ledger or events, pointing at `resume`, `close`, or a separate
+isolated worktree/branch.
 
 ## Invariants
 
@@ -158,13 +190,20 @@ active ledger. Existing archives are never overwritten.
   adjudicated clean result or finding classifications.
 - A review classified `required_fix` returns the decision to
   `needs_reverification`.
-- A paused projection records its reason, next safe action, and artifact refs.
+- A paused projection records its reason, next safe action, artifact refs,
+  and worktree/branch/PR/base resume-pointer metadata. Pause is not close.
+- One track is `active`/`paused` per worktree; concurrent tracks live only
+  in separate isolated worktrees/branches. `new` never overwrites an `active`
+  or `paused` track in the same worktree.
+- `claimed_files` overlap with a sibling `active`/`paused` track fails closed
+  at `init`/`new`/`focus`; `status` reports the overlap read-only.
 - Closed tracks are immutable.
 - Clean closeout rejects decisions still proposed, locked, implemented,
   reopened, or needing re-verification.
 - Reopening and superseding preserve history.
-- No ledger command invokes Git, a forge, deployment, or another delivery
-  system.
+- No ledger command invokes a forge, deployment, or another delivery system;
+  Git is used only read-only (`worktree list`, branch/base detection) and
+  ledger events are never pushed to siblings.
 
 Use `validate` before verification handoff and closeout. Do not bypass a
 validation failure by hand-editing the projection.
