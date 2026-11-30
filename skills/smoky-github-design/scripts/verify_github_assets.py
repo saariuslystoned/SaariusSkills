@@ -115,8 +115,9 @@ def parse_svg_dimensions(data: bytes) -> tuple[int, int]:
     raise ValueError("SVG missing numeric viewBox or width/height attributes")
 
 
-def inspect_image(path: Path) -> dict[str, Any]:
-    data = path.read_bytes()
+def inspect_image(path: Path, data: bytes | None = None) -> dict[str, Any]:
+    if data is None:
+        data = path.read_bytes()
     suffix = path.suffix.lower()
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         fmt = "png"
@@ -151,9 +152,10 @@ def check_role(
     max_bytes: int = GITHUB_ONE_MIB,
 ) -> list[str]:
     errors: list[str] = []
-    if info["bytes"] > max_bytes:
+    # GitHub settings upload rejects a file at the 1,048,576-byte cap (strict <).
+    if info["bytes"] >= max_bytes:
         errors.append(
-            f"{role} ({info['path']}) exceeds byte cap: {info['bytes']} > {max_bytes}"
+            f"{role} ({info['path']}) exceeds byte cap: {info['bytes']} >= {max_bytes}"
         )
     w, h = info["width"], info["height"]
     if w <= 0 or h <= 0:
@@ -240,9 +242,13 @@ def _strip_code_and_comments(markdown_text: str) -> str:
     raw_html_close: str | None = None
     raw_html_bq = 0
     raw_html_list_depth = 0
+    html_block_list_depth = 0
     in_paragraph = False
     prev_bq = 0
-    list_stack: list[int] = []
+    # One list stack per blockquote depth. A nested quote uses its own indent
+    # coordinates and must not discard the enclosing list, which is restored on exit.
+    list_stacks: list[list[int]] = [[]]
+    list_stack = list_stacks[0]
 
     for line in markdown_text.splitlines(keepends=True):
         nl = "\n" if line.endswith("\n") else ""
@@ -266,7 +272,12 @@ def _strip_code_and_comments(markdown_text: str) -> str:
             in_html_block = False
             if bq_depth > prev_bq or is_blank:
                 in_paragraph = False
-            list_stack.clear()
+            if bq_depth > prev_bq:
+                while len(list_stacks) <= bq_depth:
+                    list_stacks.append([])
+            else:
+                del list_stacks[bq_depth + 1 :]
+            list_stack = list_stacks[bq_depth]
             prev_bq = bq_depth
 
         if not is_blank:
@@ -279,6 +290,8 @@ def _strip_code_and_comments(markdown_text: str) -> str:
                 in_html_comment = False
             if raw_html_close is not None and len(list_stack) < raw_html_list_depth:
                 raw_html_close = None
+            if in_html_block and len(list_stack) < html_block_list_depth:
+                in_html_block = False
 
         if fence_char:
             if not is_blank:
@@ -337,8 +350,10 @@ def _strip_code_and_comments(markdown_text: str) -> str:
             if not m_list:
                 break
             marker = m_list.group(1)
-            spaces = m_list.group(2)
-            rest = m_list.group(3)
+            # A bare "-", "*", or "1." matches the empty alternative, whose
+            # groups are None. Treat that as an empty item instead of crashing.
+            spaces = m_list.group(2) or ""
+            rest = m_list.group(3) if m_list.group(3) is not None else ""
             # In CommonMark, an empty list item or ordered list != 1 cannot interrupt a paragraph
             if in_paragraph and (
                 rest == "" or (marker[0].isdigit() and marker[:-1] != "1")
@@ -420,6 +435,7 @@ def _strip_code_and_comments(markdown_text: str) -> str:
 
             if re.match(r"^</?[A-Za-z][A-Za-z0-9-]*(?:[\s/>]|$)|^<![A-Za-z]|^<\?", stripped):
                 in_html_block = True
+                html_block_list_depth = len(list_stack)
                 in_paragraph = False
                 out_lines.append(body_no_eol + nl)
                 continue
@@ -682,7 +698,11 @@ def inspect_readme(
         unquoted_url = urllib.parse.unquote(url)
         if url.startswith(("file://", "/Users/", "/home/")):
             errors.append(f"README references machine-local path: {url}")
-        gh_repo_slug, gh_surface, is_ephemeral = classify_github_asset_repo(url)
+        try:
+            gh_repo_slug, gh_surface, is_ephemeral = classify_github_asset_repo(url)
+        except ValueError:
+            errors.append(f"README image URL is not parseable: {url}")
+            continue
         if is_ephemeral:
             errors.append(f"README references expiring signed GitHub asset URL: {url}")
         if repo_visibility == "PUBLIC":
@@ -732,7 +752,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--banner", action="append", default=[], help="16:9 or wide README banner file")
     parser.add_argument("--social", action="append", default=[], help="1280x640 social preview file")
     parser.add_argument("--avatar", action="append", default=[], help="1:1 square avatar/badge file")
-    parser.add_argument("--gif", action="append", default=[], help="Animated README mascot GIF (<= 1 MiB, 64..800px)")
+    parser.add_argument("--gif", action="append", default=[], help="Animated README mascot GIF (< 1 MiB, 64..800px)")
     parser.add_argument("--mark", action="append", default=[], help="1:1 SVG/PNG mark file")
     parser.add_argument("--readme", type=Path, help="README.md or profile/README.md to audit")
     parser.add_argument(
@@ -757,11 +777,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _read_path_snapshot(path: Path, cache: dict[Path, bytes | BaseException]) -> bytes:
+    """Read each resolved path once so repeated references share one snapshot."""
+    key = path.resolve()
+    if key not in cache:
+        try:
+            cache[key] = path.read_bytes()
+        except (FileNotFoundError, OSError) as exc:
+            cache[key] = exc
+    cached = cache[key]
+    if isinstance(cached, BaseException):
+        raise cached
+    return cached
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     assets: list[dict[str, Any]] = []
     errors: list[str] = []
     warnings: list[str] = []
+    snapshots: dict[Path, bytes | BaseException] = {}
 
     for role, paths in (
         ("banner", args.banner),
@@ -772,15 +807,20 @@ def main(argv: list[str] | None = None) -> int:
     ):
         for raw in paths:
             p = Path(raw)
-            if not p.is_file():
+            try:
+                data = _read_path_snapshot(p, snapshots)
+            except (FileNotFoundError, IsADirectoryError):
                 errors.append(f"Missing {role} file: {p}")
                 continue
+            except OSError as exc:
+                errors.append(f"{role} ({p}): {exc}")
+                continue
             try:
-                info = inspect_image(p)
+                info = inspect_image(p, data)
                 info["role"] = role
                 assets.append(info)
                 errors.extend(check_role(info, role))
-                if role == "gif" and info["bytes"] > 524_288 and info["bytes"] <= GITHUB_ONE_MIB:
+                if role == "gif" and info["bytes"] > 524_288 and info["bytes"] < GITHUB_ONE_MIB:
                     warnings.append(
                         f"gif ({info['path']}) is {info['bytes']} bytes (> 512 KiB); target < 500 KB for fast README autoplay"
                     )
@@ -792,14 +832,20 @@ def main(argv: list[str] | None = None) -> int:
         if not args.readme.is_file():
             errors.append(f"Missing README file: {args.readme}")
         else:
-            readme_report = inspect_readme(
-                args.readme,
-                args.repo_visibility,
-                args.forbid_in_public,
-                args.allow_public_shelf,
-            )
-            errors.extend(readme_report["errors"])
-            warnings.extend(readme_report["warnings"])
+            try:
+                readme_report = inspect_readme(
+                    args.readme,
+                    args.repo_visibility,
+                    args.forbid_in_public,
+                    args.allow_public_shelf,
+                )
+            except FileNotFoundError:
+                errors.append(f"Missing README file: {args.readme}")
+            except OSError as exc:
+                errors.append(f"README ({args.readme}): {exc}")
+            else:
+                errors.extend(readme_report["errors"])
+                warnings.extend(readme_report["warnings"])
 
     payload = {
         "schema": "smoky-github-design.verify.v1",
