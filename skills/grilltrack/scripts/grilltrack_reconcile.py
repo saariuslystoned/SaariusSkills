@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import copy
+import fcntl
 import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -837,13 +839,106 @@ def projected_files(plan, snapshots, decisions, api):
     return new
 
 
+@contextmanager
+def exclusive_commit_lock(state_dir):
+    """Serialize apply, recovery, and rollback for one target state directory."""
+    ordinary_path(state_dir)
+    descriptor = os.open(state_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def canonical_hashes(files):
+    return {name: digest(files[name]) for name in ("ledger.json", "events.jsonl") if name in files}
+
+
+def assert_unchanged_target(store, expected, message):
+    current = target_files(store)
+    if canonical_hashes(current) != canonical_hashes(expected) or current != expected:
+        raise ValueError(message)
+
+
+def assert_retained(retained):
+    for path, content in retained.items():
+        ordinary_path(path)
+        if not path.is_file() or path.read_bytes() != content:
+            raise ValueError("retained reconciliation source missing or changed")
+
+
+def recorded_pair(current, plan):
+    """Ledger and events that must form one snapshot for this plan."""
+    canonical = json.loads(current["ledger.json"])
+    if canonical.get("track_id") == plan["joined_track_id"]:
+        return current.get("ledger.json"), current.get("events.jsonl")
+    folder = f"archive/{plan['joined_track_id']}/"
+    return current.get(folder + "ledger.json"), current.get(folder + "events.jsonl")
+
+
+def pair_matches_receipt(ledger_bytes, events_bytes, plan, expected):
+    """Both sides of the committed pair must match the receipt projection.
+
+    Later progress may extend that pair. A ledger from this plan paired with
+    another plan's events does not.
+    """
+    if not isinstance(ledger_bytes, (bytes, bytearray)) or not isinstance(events_bytes, (bytes, bytearray)):
+        return False
+    expected_ledger = expected["ledger.json"]
+    expected_events = expected["events.jsonl"]
+    ledger_hash = digest(ledger_bytes)
+    events_hash = digest(events_bytes)
+    if ledger_hash == digest(expected_ledger) and events_hash == digest(expected_events):
+        return True
+    if len(events_bytes) < len(expected_events):
+        return False
+    if digest(events_bytes[:len(expected_events)]) != digest(expected_events):
+        return False
+    try:
+        ledger = json.loads(ledger_bytes)
+    except (json.JSONDecodeError, UnicodeError):
+        return False
+    record = {
+        "plan_id": plan["plan_id"],
+        "snapshot_ref": plan["snapshot_ref"],
+        "refs": plan["refs"],
+    }
+    return ledger.get("track_id") == plan["joined_track_id"] and ledger.get("reconciliation") == record
+
+
+def assert_completed_replay(current, plan, expected):
+    ledger_bytes, events_bytes = recorded_pair(current, plan)
+    if pair_matches_receipt(ledger_bytes, events_bytes, plan, expected):
+        return
+    try:
+        recorded = json.loads(ledger_bytes) if isinstance(ledger_bytes, (bytes, bytearray)) else {}
+    except (json.JSONDecodeError, UnicodeError):
+        recorded = {}
+    if not isinstance(recorded, dict) or recorded.get("reconciliation", {}).get("plan_id") != plan["plan_id"]:
+        raise ValueError("applied track absent from current target history")
+    raise ValueError("applied ledger and events do not match the receipt snapshot")
+
+
+def matching_receipt(applied, expected_receipt):
+    ordinary_path(applied)
+    return applied.is_file() and applied.read_bytes() == expected_receipt
+
+
 def rollback(store, journal, old, new):
+    # The caller holds the exclusive commit lock. Check each file immediately
+    # before replacing it so verification and the write stay in one section.
     for name in ("ledger.json", "events.jsonl"):
-        p = store.state_dir / name
-        if p.is_symlink() or p.read_bytes() not in (old[name], new[name]):
+        path = store.state_dir / name
+        if path.is_symlink() or not path.is_file():
             raise ValueError("interrupted target changed; refusing rollback over foreign state")
-    for name in ("ledger.json", "events.jsonl"):
-        atomic(store.state_dir / name, old[name])
+        current = path.read_bytes()
+        if digest(current) not in {digest(old[name]), digest(new[name])} or current not in (old[name], new[name]):
+            raise ValueError("interrupted target changed; refusing rollback over foreign state")
+        atomic(path, old[name])
     journal.unlink()
 
 
@@ -892,18 +987,12 @@ def reconcile_command(store, args, api):
         else:
             retained = {lineage / name: raw for name, raw in logical.items() if name != "applied.json"}
             expected_receipt = logical["applied.json"]
+        new = projected_files(plan, snapshots, decisions, api)
         if applied.exists() and not journal.exists():
             if applied.read_bytes() != expected_receipt:
                 raise ValueError("reconciliation receipt mismatch")
-            for path, content in retained.items():
-                ordinary_path(path)
-                if not path.is_file() or path.read_bytes() != content:
-                    raise ValueError("retained reconciliation source missing or changed")
-            canonical = json.loads(current["ledger.json"])
-            joined_name = f"archive/{plan['joined_track_id']}/ledger.json"
-            recorded = canonical if canonical.get("track_id") == plan["joined_track_id"] else json.loads(current.get(joined_name, b"{}"))
-            if recorded.get("reconciliation", {}).get("plan_id") != plan["plan_id"]:
-                raise ValueError("applied track absent from current target history")
+            assert_retained(retained)
+            assert_completed_replay(target_files(store), plan, new)
             api.output({**plan, "already_applied": True, "applied": True})
             return
         if not journal.exists() and current != snapshots["current"]:
@@ -916,39 +1005,70 @@ def reconcile_command(store, args, api):
         if not args.apply:
             api.output({**plan, "already_applied": False, "applied": False})
             return
-        new = projected_files(plan, snapshots, decisions, api)
-        if journal.exists():
-            if json.loads(journal.read_bytes()).get("plan_id") != plan["plan_id"]:
+        with exclusive_commit_lock(state):
+            ordinary_path(journal)
+            ordinary_path(applied)
+            if journal.is_file() and json.loads(journal.read_bytes()).get("plan_id") != plan["plan_id"]:
                 raise ValueError("another reconciliation is interrupted")
-            rollback(store, journal, snapshots["current"], new)
-        if target_files(store) != snapshots["current"]:
-            raise ValueError("target changed before publication")
-        for path, content in retained.items():
-            immutable(path, content)
-        if target_files(store) != snapshots["current"]:
-            raise ValueError("target changed while staging reconciliation")
-        state.joinpath("work").mkdir(exist_ok=True)
-        atomic(journal, encoded({"plan_id": plan["plan_id"]}))
-        committed = False
-        try:
-            if os.environ.get("GRILLTRACK_TEST_FAILPOINT") == "reconcile_before_publish":
-                raise ValueError("injected failure before publication")
-            atomic(store.ledger_path, new["ledger.json"])
-            failpoint = os.environ.get("GRILLTRACK_TEST_FAILPOINT")
-            if failpoint == "reconcile_crash_after_ledger":
-                os._exit(86)
-            if failpoint == "reconcile_after_ledger":
-                raise ValueError("injected failure after ledger")
-            atomic(store.events_path, new["events.jsonl"])
-            if failpoint == "reconcile_after_events":
-                raise ValueError("injected failure after events")
-            immutable(applied, expected_receipt)
-            committed = True
-            journal.unlink()
-        except Exception:
-            if not committed:
+            if matching_receipt(applied, expected_receipt) and not journal.is_file():
+                assert_retained(retained)
+                assert_completed_replay(target_files(store), plan, new)
+                api.output({**plan, "already_applied": True, "applied": True})
+                return
+            if journal.is_file() and applied.is_file():
+                if applied.read_bytes() != expected_receipt:
+                    raise ValueError("reconciliation receipt mismatch")
+                assert_retained(retained)
+                fresh = target_files(store)
+                ledger_bytes, events_bytes = recorded_pair(fresh, plan)
+                if pair_matches_receipt(ledger_bytes, events_bytes, plan, new):
+                    journal.unlink()
+                    api.output({**plan, "already_applied": True, "applied": True})
+                    return
+                raise ValueError("receipted reconciliation does not match the target; refusing rollback")
+            if journal.is_file():
                 rollback(store, journal, snapshots["current"], new)
-            raise
-        api.output({**plan, "already_applied": False, "applied": True})
+            assert_unchanged_target(store, snapshots["current"], "target changed before publication")
+            for path, content in retained.items():
+                immutable(path, content)
+            assert_unchanged_target(store, snapshots["current"], "target changed while staging reconciliation")
+            if matching_receipt(applied, expected_receipt):
+                assert_retained(retained)
+                assert_completed_replay(target_files(store), plan, new)
+                api.output({**plan, "already_applied": True, "applied": True})
+                return
+            state.joinpath("work").mkdir(exist_ok=True)
+            assert_unchanged_target(store, snapshots["current"], "target changed before publication")
+            atomic(journal, encoded({"plan_id": plan["plan_id"]}))
+            committed = False
+            try:
+                if os.environ.get("GRILLTRACK_TEST_FAILPOINT") == "reconcile_before_publish":
+                    raise ValueError("injected failure before publication")
+                assert_unchanged_target(store, snapshots["current"], "target changed before publication")
+                atomic(store.ledger_path, new["ledger.json"])
+                failpoint = os.environ.get("GRILLTRACK_TEST_FAILPOINT")
+                if failpoint == "reconcile_crash_after_ledger":
+                    os._exit(86)
+                if failpoint == "reconcile_after_ledger":
+                    raise ValueError("injected failure after ledger")
+                inflight = target_files(store)
+                old_events = snapshots["current"]["events.jsonl"]
+                if (digest(inflight["ledger.json"]) != digest(new["ledger.json"])
+                        or digest(inflight["events.jsonl"]) != digest(old_events)
+                        or any(inflight.get(name) != content
+                                for name, content in snapshots["current"].items()
+                                if name not in {"ledger.json", "events.jsonl"})):
+                    raise ValueError("target changed before publication")
+                atomic(store.events_path, new["events.jsonl"])
+                if failpoint == "reconcile_after_events":
+                    raise ValueError("injected failure after events")
+                immutable(applied, expected_receipt)
+                committed = True
+                journal.unlink()
+            except Exception:
+                if not committed:
+                    rollback(store, journal, snapshots["current"], new)
+                raise
+            api.output({**plan, "already_applied": False, "applied": True})
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         raise api.LedgerError(str(exc)) from exc

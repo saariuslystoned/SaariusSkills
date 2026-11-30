@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import copy
+import errno
+import fcntl
 import json
 import hashlib
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 CLI = Path(__file__).resolve().parents[1] / "skills/grilltrack/scripts/grilltrack_ledger.py"
 ROOT = Path(__file__).resolve().parents[1]
@@ -1208,6 +1212,375 @@ class IndependentHistoryTests(unittest.TestCase):
         result = self.reconcile(base=unrelated)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("incompatible", result.stderr)
+
+
+PAUSE_APPLY = """
+import os, runpy, sys, time
+from pathlib import Path
+mode, ready, release, sentinel, cli = sys.argv[1:6]
+needle = None if sentinel == "-" else Path(sentinel).read_bytes()
+original = os.replace
+state = {"paused": False}
+def wrapped(src, dst, *args, **kwargs):
+    if not state["paused"]:
+        data = Path(src).read_bytes()
+        name = Path(dst).name
+        hit = (
+            (mode == "before-journal" and name == "reconcile-transaction.json")
+            or (mode == "during-publish" and name == "events.jsonl" and data != needle)
+            or (mode == "during-rollback" and name == "ledger.json" and needle is not None and data == needle)
+        )
+        if hit:
+            state["paused"] = True
+            Path(ready).write_text("ready")
+            while not Path(release).exists():
+                time.sleep(0.01)
+    return original(src, dst, *args, **kwargs)
+os.replace = wrapped
+sys.argv = [cli, *sys.argv[6:]]
+sys.path.insert(0, str(Path(cli).parent))
+runpy.run_path(cli, run_name="__main__")
+"""
+
+
+LOG_REPLACE = """
+import os, runpy, sys
+from pathlib import Path
+log, old_path, cli = sys.argv[1:4]
+old = Path(old_path).read_bytes()
+original = os.replace
+def wrapped(src, dst, *args, **kwargs):
+    data = Path(src).read_bytes()
+    if Path(dst).name == "ledger.json" and data == old:
+        Path(log).write_text("rolled-back-old-ledger\\n")
+    return original(src, dst, *args, **kwargs)
+os.replace = wrapped
+sys.argv = [cli, *sys.argv[4:]]
+sys.path.insert(0, str(Path(cli).parent))
+runpy.run_path(cli, run_name="__main__")
+"""
+
+
+class CommitSerializationTests(unittest.TestCase):
+    def setUp(self):
+        self.case = ReconcileTests()
+        self.case.setUp()
+        self.handles = []
+
+    def tearDown(self):
+        for handle in self.handles:
+            handle.close()
+        self.case.tearDown()
+
+    def approved(self, title):
+        case = self.case
+        result = case.cli(
+            "reconcile", "--base-ref", case.base, "--current-ref", case.current,
+            "--incoming-ref", case.incoming, "--title", title,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def signals(self):
+        root = self.case.root
+        ready = root / "ready"
+        release = root / "release"
+        sentinel = root / "sentinel"
+        return ready, release, sentinel
+
+    def spawn(self, argv):
+        root = self.case.root
+        stamp = str(time.time_ns())
+        stdout = open(root / f"stdout-{stamp}.log", "w", encoding="utf-8")
+        stderr = open(root / f"stderr-{stamp}.log", "w", encoding="utf-8")
+        self.handles.extend((stdout, stderr))
+        proc = subprocess.Popen(argv, stdout=stdout, stderr=stderr)
+        proc.stdout_path = Path(stdout.name)
+        proc.stderr_path = Path(stderr.name)
+        return proc
+
+    def apply_argv(self, plan, title):
+        case = self.case
+        return [
+            sys.executable, str(CLI), "--project", str(case.project), "reconcile",
+            "--base-ref", case.base, "--current-ref", case.current,
+            "--incoming-ref", case.incoming, "--title", title, "--apply", plan["plan_id"],
+        ]
+
+    def paused_argv(self, mode, ready, release, sentinel, plan, title):
+        case = self.case
+        return [
+            sys.executable, "-c", PAUSE_APPLY, mode, str(ready), str(release), str(sentinel), str(CLI),
+            "--project", str(case.project), "reconcile",
+            "--base-ref", case.base, "--current-ref", case.current,
+            "--incoming-ref", case.incoming, "--title", title, "--apply", plan["plan_id"],
+        ]
+
+    def await_ready(self, ready, proc):
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if ready.exists():
+                return
+            if proc.poll() is not None:
+                detail = proc.stderr_path.read_text(encoding="utf-8")
+                raise AssertionError(detail[-1000:] or f"paused apply exited {proc.returncode}")
+            time.sleep(0.02)
+        raise AssertionError("timed out waiting for the commit section")
+
+    def finish(self, proc):
+        try:
+            proc.wait(timeout=40)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+
+    def release_all(self, release, procs):
+        release.write_text("go", encoding="utf-8")
+        for proc in procs:
+            if proc is not None:
+                self.finish(proc)
+
+    def lock_held(self):
+        descriptor = os.open(self.case.project / ".grilltrack", os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    return True
+                raise
+            else:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                return False
+        finally:
+            os.close(descriptor)
+
+    def still_running(self, proc, seconds):
+        try:
+            proc.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            return True
+        return False
+
+    def git_file(self, name):
+        return subprocess.check_output(
+            ["git", "-C", str(self.case.project), "show", f"{self.case.current}:.grilltrack/{name}"]
+        )
+
+    def test_two_plans_cannot_commit_from_the_same_target(self):
+        first = self.approved("First approved plan")
+        second = self.approved("Second approved plan")
+        self.assertNotEqual(first["plan_id"], second["plan_id"])
+        ready, release, sentinel = self.signals()
+        paused = other = None
+        try:
+            paused = self.spawn(self.paused_argv(
+                "before-journal", ready, release, "-", first, "First approved plan"))
+            self.await_ready(ready, paused)
+            other = self.spawn(self.apply_argv(second, "Second approved plan"))
+            blocked = self.still_running(other, 10)
+            self.assertTrue(blocked, "second plan committed while the first plan was publishing the same target")
+            self.assertTrue(self.lock_held(), "exclusive commit lock was not held across publication")
+        finally:
+            self.release_all(release, (paused, other))
+        self.assertEqual(paused.returncode, 0, paused.stderr_path.read_text(encoding="utf-8")[-1500:])
+        self.assertNotEqual(other.returncode, 0)
+        ledger = json.loads((self.case.project / ".grilltrack/ledger.json").read_text())
+        self.assertEqual(ledger["reconciliation"]["plan_id"], first["plan_id"])
+        self.assertFalse((self.case.project / ".grilltrack/work/reconcile-transaction.json").exists())
+
+    def test_retry_cannot_roll_back_an_active_publisher(self):
+        plan = self.approved("Composed fixture")
+        ready, release, sentinel = self.signals()
+        sentinel.write_bytes(self.git_file("events.jsonl"))
+        paused = retry = None
+        try:
+            paused = self.spawn(self.paused_argv(
+                "during-publish", ready, release, sentinel, plan, "Composed fixture"))
+            self.await_ready(ready, paused)
+            inflight = (self.case.project / ".grilltrack/ledger.json").read_bytes()
+            self.assertNotEqual(inflight, self.git_file("ledger.json"))
+            retry = self.spawn(self.apply_argv(plan, "Composed fixture"))
+            deadline = time.time() + 10
+            rolled_back = False
+            while time.time() < deadline:
+                if (self.case.project / ".grilltrack/ledger.json").read_bytes() != inflight:
+                    rolled_back = True
+                    break
+                if retry.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertFalse(rolled_back, "retry rolled back a publisher that was still committing")
+            self.assertIsNone(retry.poll(), "retry entered recovery while the publisher held the commit lock")
+            self.assertTrue(self.lock_held(), "publisher does not hold the exclusive commit lock")
+        finally:
+            self.release_all(release, (paused, retry))
+        self.assertEqual(paused.returncode, 0, paused.stderr_path.read_text(encoding="utf-8")[-1500:])
+        self.assertEqual(retry.returncode, 0, retry.stderr_path.read_text(encoding="utf-8")[-1500:])
+        self.assertTrue(json.loads(retry.stdout_path.read_text(encoding="utf-8"))["already_applied"])
+        self.assertFalse((self.case.project / ".grilltrack/work/reconcile-transaction.json").exists())
+        self.assertEqual((self.case.project / ".grilltrack/ledger.json").read_bytes(), inflight)
+
+    def test_rollback_holds_the_lock_across_replacement(self):
+        plan = self.approved("Composed fixture")
+        foreign_plan = self.approved("Foreign plan")
+        crash = self.case.reconcile("--apply", plan["plan_id"], failpoint="reconcile_crash_after_ledger")
+        self.assertEqual(crash.returncode, 86)
+        ready, release, sentinel = self.signals()
+        sentinel.write_bytes(self.git_file("ledger.json"))
+        before = (self.case.project / ".grilltrack/ledger.json").read_bytes()
+        paused = foreign = None
+        try:
+            paused = self.spawn(self.paused_argv(
+                "during-rollback", ready, release, sentinel, plan, "Composed fixture"))
+            self.await_ready(ready, paused)
+            self.assertTrue(
+                self.lock_held(),
+                "rollback does not hold the exclusive commit lock across verification and replacement",
+            )
+            foreign = self.spawn(self.apply_argv(foreign_plan, "Foreign plan"))
+            self.assertTrue(self.still_running(foreign, 10), "foreign plan entered commit during rollback")
+            self.assertEqual((self.case.project / ".grilltrack/ledger.json").read_bytes(), before)
+        finally:
+            self.release_all(release, (paused, foreign))
+        self.assertEqual(paused.returncode, 0, paused.stderr_path.read_text(encoding="utf-8")[-1500:])
+        self.assertNotEqual(foreign.returncode, 0)
+        ledger = json.loads((self.case.project / ".grilltrack/ledger.json").read_text())
+        self.assertEqual(ledger["reconciliation"]["plan_id"], plan["plan_id"])
+        self.assertFalse((self.case.project / ".grilltrack/work/reconcile-transaction.json").exists())
+
+    def forward_recovery(self, case, plan, old_ledger):
+        state = case.project / ".grilltrack"
+        committed = {name: (state / name).read_bytes() for name in ("ledger.json", "events.jsonl")}
+        receipt_path = state / "lineage" / plan["plan_id"] / "applied.json"
+        receipt = receipt_path.read_bytes()
+        _, reconcile = retention_modules()
+        journal = state / "work" / "reconcile-transaction.json"
+        journal.write_bytes(reconcile.encoded({"plan_id": plan["plan_id"]}))
+        log = case.root / "rollback.log"
+        old_path = case.root / "old-ledger.bin"
+        old_path.write_bytes(old_ledger)
+        args = [
+            "--project", str(case.project), "reconcile",
+            "--base-ref", case.base, "--current-ref", case.current,
+            "--incoming-ref", case.incoming, "--title", "Composed fixture",
+            "--apply", plan["plan_id"],
+        ]
+        result = subprocess.run(
+            [sys.executable, "-c", LOG_REPLACE, str(log), str(old_path), str(CLI), *args],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(log.exists(), "recovery rolled back a receipted commit")
+        self.assertEqual((state / "ledger.json").read_bytes(), committed["ledger.json"])
+        self.assertEqual((state / "events.jsonl").read_bytes(), committed["events.jsonl"])
+        self.assertEqual(receipt_path.read_bytes(), receipt)
+        self.assertFalse(journal.exists())
+        again = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertTrue(json.loads(again.stdout)["already_applied"])
+        self.assertEqual((state / "ledger.json").read_bytes(), committed["ledger.json"])
+
+    def test_receipted_commit_with_stale_journal_recovers_forward(self):
+        plan = self.case.plan()
+        applied = self.case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.forward_recovery(self.case, plan, self.git_file("ledger.json"))
+
+    def test_legacy_receipt_with_stale_journal_recovers_forward(self):
+        case = self.case
+        plan = self.legacy_applied(case)
+        old_ledger = self.git_file("ledger.json")
+        self.forward_recovery(case, plan, old_ledger)
+
+    def test_replay_refuses_ledger_paired_with_another_plans_events(self):
+        case = self.case
+        plan = case.plan()
+        other = self.approved("Another plan")
+        self.assertNotEqual(plan["plan_id"], other["plan_id"])
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        exact = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(exact.returncode, 0, exact.stderr)
+        self.assertTrue(json.loads(exact.stdout)["already_applied"])
+        focus = case.cli("focus", "--domain", "integration", "--cadence", "sequential")
+        self.assertEqual(focus.returncode, 0, focus.stderr)
+        progressed_ledger = (case.project / ".grilltrack/ledger.json").read_bytes()
+        continued = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(continued.returncode, 0, continued.stderr)
+        self.assertTrue(json.loads(continued.stdout)["already_applied"])
+        self.assertEqual((case.project / ".grilltrack/ledger.json").read_bytes(), progressed_ledger)
+        foreign = (json.dumps({
+            "action": "track_reconciled",
+            "at": NOW,
+            "data": {
+                "plan_id": other["plan_id"],
+                "snapshot_ref": other["snapshot_ref"],
+                "track_id": other["joined_track_id"],
+            },
+            "event_id": other["plan_id"],
+        }, sort_keys=True) + "\n").encode()
+        events = case.project / ".grilltrack/events.jsonl"
+        events.write_bytes(foreign)
+        refused = case.reconcile("--apply", plan["plan_id"])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("applied ledger and events do not match the receipt snapshot", refused.stderr)
+        self.assertEqual((case.project / ".grilltrack/ledger.json").read_bytes(), progressed_ledger)
+        self.assertEqual(events.read_bytes(), foreign)
+
+    def legacy_applied(self, case):
+        _, reconcile = retention_modules()
+        import grilltrack_ledger as api
+        args = SimpleNamespace(
+            base_ref=case.base, current_ref=case.current, incoming_ref=case.incoming,
+            title="Composed fixture", adjudication_file=None,
+        )
+        plan, sources, decisions, prior = reconcile.build_plan(
+            api.Store(str(case.project)), args, api, schema=reconcile.V1)
+        files = reconcile.expected_retention(plan, sources, decisions, prior, api)
+        root = case.project / ".grilltrack/lineage" / plan["plan_id"]
+        for name, data in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        for name, data in reconcile.projected_files(plan, sources, decisions, api).items():
+            (case.project / ".grilltrack" / name).write_bytes(data)
+        return plan
+
+    def test_legacy_receipt_and_journal_remain_compatible(self):
+        case = self.case
+        plan = self.legacy_applied(case)
+        focus = case.cli("focus", "--domain", "legacy", "--cadence", "sequential")
+        self.assertEqual(focus.returncode, 0, focus.stderr)
+        progressed = case.state_bytes()
+        replay = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertTrue(json.loads(replay.stdout)["already_applied"])
+        self.assertEqual(replay.stdout and json.loads(replay.stdout)["schema"], "grilltrack/reconcile/v1")
+        self.assertEqual(case.state_bytes(), progressed)
+
+        extra = ReconcileTests()
+        extra.setUp()
+        try:
+            _, reconcile = retention_modules()
+            old = self.legacy_applied(extra)
+            state = extra.project / ".grilltrack"
+            projection = {name: (state / name).read_bytes() for name in ("ledger.json", "events.jsonl")}
+            (state / "lineage" / old["plan_id"] / "applied.json").unlink()
+            (state / "ledger.json").write_bytes(subprocess.check_output(
+                ["git", "-C", str(extra.project), "show", f"{extra.current}:.grilltrack/ledger.json"]
+            ))
+            (state / "work/reconcile-transaction.json").write_text(
+                json.dumps({"plan_id": old["plan_id"]}), encoding="utf-8")
+            recovered = extra.reconcile("--apply", old["plan_id"])
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertEqual(json.loads(recovered.stdout)["schema"], "grilltrack/reconcile/v1")
+            self.assertFalse((state / "work/reconcile-transaction.json").exists())
+            self.assertEqual((state / "ledger.json").read_bytes(), projection["ledger.json"])
+            self.assertEqual((state / "events.jsonl").read_bytes(), projection["events.jsonl"])
+            self.assertEqual(extra.reconcile("--apply", old["plan_id"]).returncode, 0)
+        finally:
+            extra.tearDown()
 
 
 if __name__ == "__main__":
