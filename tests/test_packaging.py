@@ -1004,6 +1004,8 @@ exit "$1"
         )
         self.assertEqual(help_run.returncode, 0, help_run.stderr)
         self.assertIn("export-md", help_run.stdout)
+        self.assertIn("--host", help_run.stdout)
+        self.assertIn("fleet", help_run.stdout)
 
     def test_smoky_github_design_skill_is_packaged_and_verifies_assets(self) -> None:
         skill = (GITHUB_DESIGN_SKILL / "SKILL.md").read_text(encoding="utf-8")
