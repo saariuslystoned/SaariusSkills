@@ -57,10 +57,11 @@ repo-owned bindings and the local-only Python helpers.
   or hardware product demos with Gemini media tools, frame-accurate FFmpeg/DSP
   editing, privacy redaction, contact-sheet frame QA, and mono phone-speaker
   mastering.
-- [agy-sidebar-session](skills/agy-sidebar-session/SKILL.md): start, message,
-  inspect, fork, wait on, stop, and export top-level Antigravity 2.0 sidebar
-  sessions across any project via `agentapi` and the 365 local
-  `LanguageServerService` ConnectRPC endpoints.
+- [agy-sidebar-session](skills/agy-sidebar-session/SKILL.md): start, hand off,
+  message, inspect, fork, wait on, stop, and export top-level Antigravity 2.0
+  sidebar sessions locally or across SSH hosts (`--host`, `--wait`, `fleet`,
+  `quota --fleet`) via `agentapi` and the 365 `LanguageServerService` ConnectRPC
+  endpoints.
 
 For the performance migration, update prompts and configured skill references
 from `smoky-ci-performance` to `smoky-performance`. Update scripts from
