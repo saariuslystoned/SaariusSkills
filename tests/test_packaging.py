@@ -1006,6 +1006,16 @@ exit "$1"
         self.assertIn("export-md", help_run.stdout)
         self.assertIn("--host", help_run.stdout)
         self.assertIn("fleet", help_run.stdout)
+        new_help_run = subprocess.run(
+            [sys.executable, str(helper), "new", "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(new_help_run.returncode, 0, new_help_run.stderr)
+        self.assertIn("--swarm-tiered", new_help_run.stdout)
+        self.assertIn("--swarm-xhigh", new_help_run.stdout)
+        self.assertIn("--dry-run", new_help_run.stdout)
 
     def test_smoky_github_design_skill_is_packaged_and_verifies_assets(self) -> None:
         skill = (GITHUB_DESIGN_SKILL / "SKILL.md").read_text(encoding="utf-8")

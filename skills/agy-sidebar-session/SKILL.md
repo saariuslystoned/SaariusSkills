@@ -32,6 +32,19 @@ python3 scripts/agy-session.py --host devbox new \
   --prompt "Review the latest branch diff and return findings." \
   --wait --timeout-seconds 180
 
+# 2b. Launch a 3-tier /swarm session (Orchestrator Neon + Hydrogen authors + Neon verifiers)
+python3 scripts/agy-session.py --host devbox new \
+  --swarm-tiered \
+  --title "Tiered Swarm Sprint" \
+  --prompt "Implement the feature slice and verify all tests pass."
+
+# High-complexity architecture/kernel tasks: bump coordinator to Gemini 4 Neon (XHigh)
+python3 scripts/agy-session.py --host devbox new \
+  --swarm-tiered --swarm-xhigh \
+  --title "Kernel Architecture Swarm" \
+  --prompt "Audit lock ordering and fix the race condition." \
+  --dry-run
+
 # Long handoff prompts can be read from a local file (forwarded cleanly over --host)
 python3 scripts/agy-session.py --host devbox new \
   --title "Handoff Context" \
@@ -79,15 +92,30 @@ python3 scripts/agy-session.py rpc ListBackgroundTasks '{}'
 | `hosts` | `AGY_FLEET_HOSTS` (CSV) | Default host list for `fleet` and `quota --fleet` (defaults to `["local"]`). |
 | `ssh_timeout` | `AGY_SSH_TIMEOUT` | SSH `ConnectTimeout` in seconds (default `10`). |
 
+## Tiered Remote `/swarm` Preset (`--swarm-tiered` & `--swarm-xhigh`)
+
+Pass `--swarm-tiered` on `new` (works locally and over `--host`) to launch a token-efficient 3-tier `/swarm` session without hand-writing worker policy boilerplate:
+
+- **Coordinator default:** `gemini-pro-orchestrator-neon` (`Orchestrator (Neon)` — Neon quality with routine steps offloaded to Hydrogen). Pass `--swarm-xhigh` to default the coordinator to `gemini-4-neon-xhigh`, or pass `--model <id-or-alias>` to override explicitly.
+- **Authors / Scouts / Test Runners:** `gemini-4-hydrogen-high` (override with `--swarm-author-model <id-or-alias>`), with `workspace:"share"` and non-overlapping file ownership for parallel editors.
+- **Verifiers & Auto-Escalation Target:** `gemini-4-neon-high` (override with `--swarm-verifier-model <id-or-alias>`; 1 verifier per 2–3 authors). Authorizes in-place `swarm{action:"model", ...}` escalation (preserving conversation & workspace) only on repeated failures, repeated verifier rejections, or UB/concurrency/ABI/security-critical code.
+- **Idempotent & inspectable:** `--swarm-tiered` prefixes `/swarm ` cleanly without duplicating an existing `/swarm` prefix or policy header, and `--dry-run` prints the exact resolved model, prompt, and local/remote command args without touching a live daemon or SSH.
+
 ## Model Aliases & Separate Non-Gemini Quota
 
 Antigravity tracks **Claude / GPT** models in a separate quota bucket (`3p-weekly`, `3p-5h`) from **Gemini** (`gemini-weekly`, `gemini-5h`). Use `fleet` or `quota --fleet` to compare headroom across hosts before dispatching, and pass short aliases via `--model`:
 
 | Human Label | Exact `--model` ID | Short Alias |
 | --- | --- | --- |
+| **Orchestrator (Neon)** *(Default for `--swarm-tiered`)* | `gemini-pro-orchestrator-neon` | `orchestrator-neon`, `orch-neon`, `neon-orchestrator` |
+| **Orchestrator (Carbon)** | `gemini-pro-orchestrator` | `orchestrator`, `orchestrator-carbon`, `orch-carbon`, `carbon-orchestrator` |
+| **Orchestrator (Argon)** | `gemini-pro-orchestrator-argon` | `orchestrator-argon`, `orch-argon`, `argon-orchestrator` |
+| **Gemini 4 Neon (High/XHigh/Med/Low)** | `gemini-4-neon-{high,xhigh,medium,low}` | `neon`, `neon-high`, `neon-xhigh`, `neon-medium`, `neon-low` |
+| **Gemini 4 Hydrogen (High/XHigh/Med/Low)** | `gemini-4-hydrogen-{high,xhigh,medium,low}` | `hydrogen`, `hydrogen-high`, `hydrogen-xhigh`, `hydrogen-medium`, `hydrogen-low` |
+| **Gemini 4 Carbon (High/Med/Low)** | `gemini-4-carbon-{high,medium,low}` | `carbon`, `carbon-high`, `carbon-medium`, `carbon-low` |
+| **Gemini 4 Argon (High/Med/Low)** | `gemini-4-argon-{high,medium,low}` | `argon`, `argon-high`, `argon-medium`, `argon-low` |
 | **Claude Opus 5.5 (High/Med/Low)** | `claude-opus-5-5-{high,medium,low}` | `opus`, `opus-5.5`, `opus-high`, `opus-medium`, `opus-low` |
 | **Claude Sonnet 5.5 (High/Med/Low)** | `claude-sonnet-5-5-{high,medium,low}` | `sonnet`, `sonnet-5.5`, `sonnet-high`, `sonnet-medium`, `sonnet-low` |
-| **Gemini 4 Argon (High/Med/Low)** | `gemini-4-argon-{high,medium,low}` | `argon`, `argon-high`, `argon-medium`, `argon-low` |
 | **Tier Aliases** | `flash_lite`, `flash`, `pro` | Passed directly to `agentapi` |
 
 ## Direct `agentapi` CLI Reference

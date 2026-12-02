@@ -31,6 +31,13 @@ _HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _DEFAULT_SSH_TIMEOUT = 10
 _PLANNER_HEADING_RE = re.compile(r"^###\s+Planner Response\s*$", re.MULTILINE)
 _ANY_H3_RE = re.compile(r"^###\s+", re.MULTILINE)
+_SWARM_PREFIX_RE = re.compile(r"^\s*/swarm(?=$|\s)", re.IGNORECASE)
+_SWARM_POLICY_MARKER = "[Swarm 3-Tier Policy]"
+
+SWARM_DEFAULT_COORDINATOR_MODEL = "gemini-pro-orchestrator-neon"
+SWARM_XHIGH_COORDINATOR_MODEL = "gemini-4-neon-xhigh"
+SWARM_DEFAULT_AUTHOR_MODEL = "gemini-4-hydrogen-high"
+SWARM_DEFAULT_VERIFIER_MODEL = "gemini-4-neon-high"
 
 
 def default_config_path(override: str | None = None) -> Path:
@@ -322,6 +329,40 @@ def run_agentapi(args: list[str], project_id: str | None = None) -> dict[str, An
 
 
 MODEL_ALIASES: dict[str, str] = {
+    # Orchestrators
+    "orchestrator-neon": "gemini-pro-orchestrator-neon",
+    "orch-neon": "gemini-pro-orchestrator-neon",
+    "neon-orchestrator": "gemini-pro-orchestrator-neon",
+    "orchestrator": "gemini-pro-orchestrator",
+    "orchestrator-carbon": "gemini-pro-orchestrator",
+    "orch-carbon": "gemini-pro-orchestrator",
+    "carbon-orchestrator": "gemini-pro-orchestrator",
+    "orchestrator-argon": "gemini-pro-orchestrator-argon",
+    "orch-argon": "gemini-pro-orchestrator-argon",
+    "argon-orchestrator": "gemini-pro-orchestrator-argon",
+    # Gemini 4 Neon
+    "neon": "gemini-4-neon-high",
+    "neon-high": "gemini-4-neon-high",
+    "neon-xhigh": "gemini-4-neon-xhigh",
+    "neon-medium": "gemini-4-neon-medium",
+    "neon-low": "gemini-4-neon-low",
+    # Gemini 4 Hydrogen
+    "hydrogen": "gemini-4-hydrogen-high",
+    "hydrogen-high": "gemini-4-hydrogen-high",
+    "hydrogen-xhigh": "gemini-4-hydrogen-xhigh",
+    "hydrogen-medium": "gemini-4-hydrogen-medium",
+    "hydrogen-low": "gemini-4-hydrogen-low",
+    # Gemini 4 Carbon
+    "carbon": "gemini-4-carbon-high",
+    "carbon-high": "gemini-4-carbon-high",
+    "carbon-medium": "gemini-4-carbon-medium",
+    "carbon-low": "gemini-4-carbon-low",
+    # Gemini 4 Argon
+    "argon": "gemini-4-argon-high",
+    "argon-high": "gemini-4-argon-high",
+    "argon-medium": "gemini-4-argon-medium",
+    "argon-low": "gemini-4-argon-low",
+    # Claude 5.5
     "opus": "claude-opus-5-5-high",
     "opus-5.5": "claude-opus-5-5-high",
     "claude-opus-5.5": "claude-opus-5-5-high",
@@ -334,18 +375,96 @@ MODEL_ALIASES: dict[str, str] = {
     "sonnet-high": "claude-sonnet-5-5-high",
     "sonnet-medium": "claude-sonnet-5-5-medium",
     "sonnet-low": "claude-sonnet-5-5-low",
-    "argon": "gemini-4-argon-high",
-    "argon-high": "gemini-4-argon-high",
-    "argon-medium": "gemini-4-argon-medium",
-    "argon-low": "gemini-4-argon-low",
 }
 
 
 def resolve_model_id(model: str | None) -> str | None:
     if not model:
         return None
-    key = model.strip().lower()
-    return MODEL_ALIASES.get(key, model.strip())
+    cleaned = model.strip()
+    if not cleaned:
+        return None
+    return MODEL_ALIASES.get(cleaned.lower(), cleaned)
+
+
+def build_swarm_tiered_prompt(
+    prompt: str,
+    *,
+    author_model: str = SWARM_DEFAULT_AUTHOR_MODEL,
+    verifier_model: str = SWARM_DEFAULT_VERIFIER_MODEL,
+) -> str:
+    """Render an idempotent `/swarm` prompt with the 3-tier worker policy header."""
+    match = _SWARM_PREFIX_RE.match(prompt)
+    body = prompt[match.end() :].lstrip() if match else prompt.lstrip()
+    if body.startswith(_SWARM_POLICY_MARKER):
+        return f"/swarm {body}"
+    header = (
+        f"/swarm {_SWARM_POLICY_MARKER}\n"
+        f'- Authors / Scouts / Test Runners: spawn with model:"{author_model}". '
+        'Give parallel editors workspace:"share" and non-overlapping file ownership.\n'
+        f'- Verifiers: spawn with model:"{verifier_model}" (1 verifier per 2-3 authors).\n'
+        "- In-Place Auto-Escalation: upgrade a waiting author in-place via "
+        f'swarm{{action:"model", name:"<worker>", model:"{verifier_model}"}} '
+        "(preserving its conversation and workspace — never kill and re-add) ONLY when: "
+        "(1) it fails tests/builds twice on the same error, "
+        "(2) the verifier rejects the same issue twice, or "
+        "(3) it touches UB, concurrency, ABI, or security-critical code.\n"
+        "- Teardown & Quota Hygiene: scope briefs to concrete acceptance criteria, "
+        "avoid PR/diff spam, land/harvest work before killing workers, and post [done] when complete."
+    )
+    return f"{header}\n\n{body}" if body else header
+
+
+def prepare_new_request(ns: argparse.Namespace) -> dict[str, Any]:
+    """Single owner for resolving `new` prompt, model, and `--swarm-tiered` policy."""
+    raw_prompt = _read_text_input(ns.prompt, ns.prompt_file, "prompt")
+    swarm_xhigh = bool(getattr(ns, "swarm_xhigh", False))
+    swarm_tiered = bool(getattr(ns, "swarm_tiered", False) or swarm_xhigh)
+    author_override = getattr(ns, "swarm_author_model", None)
+    verifier_override = getattr(ns, "swarm_verifier_model", None)
+
+    if (author_override is not None or verifier_override is not None) and not swarm_tiered:
+        raise RuntimeError(
+            "--swarm-author-model and --swarm-verifier-model require --swarm-tiered (or --swarm-xhigh)."
+        )
+
+    explicit_model = resolve_model_id(ns.model)
+    if swarm_tiered:
+        if author_override is not None and not author_override.strip():
+            raise RuntimeError("--swarm-author-model cannot be empty.")
+        if verifier_override is not None and not verifier_override.strip():
+            raise RuntimeError("--swarm-verifier-model cannot be empty.")
+        coordinator_model = (
+            explicit_model
+            or (SWARM_XHIGH_COORDINATOR_MODEL if swarm_xhigh else SWARM_DEFAULT_COORDINATOR_MODEL)
+        )
+        author_model = resolve_model_id(author_override) or SWARM_DEFAULT_AUTHOR_MODEL
+        verifier_model = resolve_model_id(verifier_override) or SWARM_DEFAULT_VERIFIER_MODEL
+        prompt_text = build_swarm_tiered_prompt(
+            raw_prompt,
+            author_model=author_model,
+            verifier_model=verifier_model,
+        )
+        swarm_config: dict[str, str] | None = {
+            "coordinatorModel": coordinator_model,
+            "authorModel": author_model,
+            "verifierModel": verifier_model,
+        }
+        return {
+            "prompt": prompt_text,
+            "model": coordinator_model,
+            "remote_model": ns.model if explicit_model else coordinator_model,
+            "swarm_tiered": True,
+            "swarm_config": swarm_config,
+        }
+
+    return {
+        "prompt": raw_prompt,
+        "model": explicit_model,
+        "remote_model": ns.model if explicit_model else None,
+        "swarm_tiered": False,
+        "swarm_config": None,
+    }
 
 
 def extract_last_planner_reply(markdown: str) -> tuple[int, str | None]:
@@ -458,26 +577,38 @@ def _script_source() -> str:
     return script_path.read_text(encoding="utf-8")
 
 
+def _resolve_remote_project_selector(
+    project: str | None, default_project: str | None
+) -> str | None:
+    eff = project if project is not None else default_project
+    if not eff:
+        return None
+    cleaned = eff.strip()
+    if not cleaned or cleaned.lower() in ("auto", "current"):
+        return None
+    return cleaned
+
+
 def _build_remote_args(
-    ns: argparse.Namespace, default_project: str | None
+    ns: argparse.Namespace,
+    default_project: str | None,
+    prepared_new: dict[str, Any] | None = None,
 ) -> tuple[list[str], int]:
     cmd = ns.command
     timeout_hint = 45
     if cmd == "new":
-        prompt_text = _read_text_input(ns.prompt, ns.prompt_file, "prompt")
+        prepared = prepared_new if prepared_new is not None else prepare_new_request(ns)
         args = ["new"]
-        eff_project = ns.project
-        if eff_project is None and default_project:
-            eff_project = default_project
-        if eff_project and eff_project.strip().lower() not in ("auto", "current"):
+        eff_project = _resolve_remote_project_selector(ns.project, default_project)
+        if eff_project:
             args.extend(["--project", eff_project])
         if ns.title:
             args.extend(["--title", ns.title])
-        if ns.model:
-            args.extend(["--model", ns.model])
+        if prepared["remote_model"]:
+            args.extend(["--model", prepared["remote_model"]])
         if ns.profile:
             args.extend(["--profile", ns.profile])
-        args.extend(["--prompt", prompt_text])
+        args.extend(["--prompt", prepared["prompt"]])
         if ns.wait or ns.markdown:
             args.append("--wait")
             args.extend(["--timeout-seconds", str(ns.timeout_seconds)])
@@ -638,10 +769,37 @@ def _probe_host_status(
         return {"host": host, "ok": False, "error": str(exc)}
 
 
+def _emit_new_dry_run(
+    *,
+    host: str,
+    project: str | None,
+    ns: argparse.Namespace,
+    prepared: dict[str, Any],
+    args_key: str,
+    args_value: list[str],
+) -> int:
+    payload: dict[str, Any] = {
+        "ok": True,
+        "dryRun": True,
+        "host": host,
+        "project": project,
+        "title": ns.title,
+        "model": prepared["model"],
+        "profile": ns.profile,
+        "prompt": prepared["prompt"],
+        args_key: args_value,
+    }
+    if prepared["swarm_tiered"]:
+        payload["swarmTiered"] = True
+        payload["swarmConfig"] = prepared["swarm_config"]
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
 def cmd_new(ns: argparse.Namespace, cfg: dict[str, Any]) -> int:
-    prompt_text = _read_text_input(ns.prompt, ns.prompt_file, "prompt")
-    pid = resolve_project_id(ns.project, default_project=cfg.get("default_project"))
-    resolved_model = resolve_model_id(ns.model)
+    prepared = prepare_new_request(ns)
+    resolved_model = prepared["model"]
+    prompt_text = prepared["prompt"]
     args = ["new-conversation"]
     if ns.title:
         args.append(f"--title={ns.title}")
@@ -650,6 +808,29 @@ def cmd_new(ns: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if ns.profile:
         args.append(f"--profile={ns.profile}")
     args.append(prompt_text)
+
+    if getattr(ns, "dry_run", False):
+        if ns.project is not None:
+            sel = ns.project.strip()
+            eff_project = (
+                os.environ.get("ANTIGRAVITY_PROJECT_ID")
+                if not sel or sel.lower() in ("auto", "current")
+                else sel
+            )
+        else:
+            eff_project = cfg.get("default_project") or os.environ.get(
+                "ANTIGRAVITY_PROJECT_ID"
+            )
+        return _emit_new_dry_run(
+            host="local",
+            project=eff_project,
+            ns=ns,
+            prepared=prepared,
+            args_key="agentapiArgs",
+            args_value=args,
+        )
+
+    pid = resolve_project_id(ns.project, default_project=cfg.get("default_project"))
     result = run_agentapi(args, project_id=pid)
     conv_id = (
         result.get("response", {})
@@ -668,6 +849,9 @@ def cmd_new(ns: argparse.Namespace, cfg: dict[str, Any]) -> int:
         "profile": ns.profile,
         "result": result,
     }
+    if prepared["swarm_tiered"]:
+        payload["swarmTiered"] = True
+        payload["swarmConfig"] = prepared["swarm_config"]
     exit_code = 0 if ok else 1
     if ok and conv_id and (ns.wait or ns.markdown):
         wait_info, exit_code = _wait_and_collect_reply(
@@ -965,12 +1149,53 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_new.add_argument("--title", help="Sidebar title for the new conversation")
     p_new.add_argument(
-        "--model", help="Model tier (flash_lite|flash|pro), alias (opus/sonnet/argon), or ID"
+        "--model",
+        help=(
+            "Model tier (flash_lite|flash|pro), alias "
+            "(orchestrator-neon/neon/hydrogen/carbon/argon/opus/sonnet), or exact ID"
+        ),
     )
     p_new.add_argument("--profile", help="Agent profile name")
     p_new.add_argument("--prompt", help="Initial prompt for the new session")
     p_new.add_argument(
         "--prompt-file", help="Read initial prompt from file path (or '-' for stdin)"
+    )
+    p_new.add_argument(
+        "--swarm-tiered",
+        action="store_true",
+        help=(
+            "Launch a 3-tier /swarm session: Orchestrator (Neon) coordinator, "
+            "Hydrogen authors, Neon verifiers, and in-place escalation policy"
+        ),
+    )
+    p_new.add_argument(
+        "--swarm-xhigh",
+        action="store_true",
+        help=(
+            "Implies --swarm-tiered and defaults the coordinator model to "
+            "gemini-4-neon-xhigh (unless --model is explicitly passed)"
+        ),
+    )
+    p_new.add_argument(
+        "--swarm-author-model",
+        default=None,
+        help=(
+            "Override author/scout worker model for --swarm-tiered "
+            f"(default: {SWARM_DEFAULT_AUTHOR_MODEL}; accepts aliases)"
+        ),
+    )
+    p_new.add_argument(
+        "--swarm-verifier-model",
+        default=None,
+        help=(
+            "Override verifier & escalation target model for --swarm-tiered "
+            f"(default: {SWARM_DEFAULT_VERIFIER_MODEL}; accepts aliases)"
+        ),
+    )
+    p_new.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print resolved model, rendered prompt, and command args without launching or SSH",
     )
     p_new.add_argument(
         "--wait",
@@ -1172,6 +1397,22 @@ def main(argv: list[str] | None = None) -> int:
         if ns.command == "quota" and (ns.fleet or ns.hosts):
             raise RuntimeError(
                 "Use either --host or --fleet/--hosts with 'quota', not both."
+            )
+        if ns.command == "new" and getattr(ns, "dry_run", False):
+            validated_host = _validate_host(ns.host)
+            prepared = prepare_new_request(ns)
+            remote_args, _ = _build_remote_args(
+                ns, cfg.get("default_project"), prepared_new=prepared
+            )
+            return _emit_new_dry_run(
+                host=validated_host,
+                project=_resolve_remote_project_selector(
+                    ns.project, cfg.get("default_project")
+                ),
+                ns=ns,
+                prepared=prepared,
+                args_key="remoteArgs",
+                args_value=remote_args,
             )
         remote_args, proc_timeout = _build_remote_args(ns, cfg.get("default_project"))
         proc = run_remote(
