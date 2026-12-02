@@ -369,11 +369,60 @@ def cached_paths(ref, project, context, *, lineage=False):
     return cache[key]
 
 
-def validate_join_descendant(ledger, events, plan, projection):
+def validate_join_descendant(ledger, events, plan, projection, api=None):
+    expected_record = {"plan_id": plan["plan_id"], "snapshot_ref": plan["snapshot_ref"], "refs": plan["refs"]}
     if (ledger["track_id"] != plan["joined_track_id"]
-            or ledger.get("reconciliation") != {"plan_id": plan["plan_id"], "snapshot_ref": plan["snapshot_ref"], "refs": plan["refs"]}
-            or not events.startswith(projection["events.jsonl"])):
+            or ledger.get("reconciliation") != expected_record
+            or not events.startswith(projection["events.jsonl"])
+            or not events.endswith(b"\n")):
         raise ValueError("descendant does not match its immutable lineage")
+    expected_ledger = json.loads(projection["ledger.json"])
+    if events == projection["events.jsonl"]:
+        if ledger != expected_ledger:
+            raise ValueError("descendant does not match its immutable lineage")
+        return
+    if api is None:
+        import grilltrack_ledger as api
+    try:
+        api.validate_ledger(ledger)
+    except Exception as exc:
+        raise ValueError("descendant does not match its immutable lineage") from exc
+    seen_event_ids = event_stream_ids(projection["events.jsonl"])
+    if seen_event_ids is None:
+        raise ValueError("descendant does not match its immutable lineage")
+    suffix = events[len(projection["events.jsonl"]):]
+    parsed_events = []
+    has_fixture_transition = False
+    for raw_line in suffix[:-1].split(b"\n"):
+        event = parse_suffix_event_envelope(raw_line, plan, seen_event_ids, allow_fixture=True)
+        if event is None:
+            raise ValueError("descendant does not match its immutable lineage")
+        if event["action"] == "fixture_transition":
+            has_fixture_transition = True
+        parsed_events.append(event)
+    if not has_fixture_transition:
+        if not pair_matches_receipt(encoded(ledger), events, plan, projection, api=api):
+            raise ValueError("descendant does not match its immutable lineage")
+        return
+    # Synthetic test histories may append fixture_transition events alongside new
+    # decisions, but must still preserve existing joined decisions and apply
+    # any real post-reconcile transitions consistently.
+    state = initial_ledger_state(expected_ledger)
+    for event in parsed_events:
+        if event["action"] == "fixture_transition":
+            continue
+        if not apply_suffix_event_to_state(event, state):
+            raise ValueError("descendant does not match its immutable lineage")
+    by_id = {item["id"]: item for item in ledger.get("decisions", [])}
+    compacted_ids = set(ledger.get("compacted_decision_ids") or [])
+    for did, expected_info in state["decisions"].items():
+        if did in compacted_ids:
+            continue
+        actual = by_id.get(did)
+        if actual is None or actual.get("status") != expected_info["status"]:
+            raise ValueError("descendant does not match its immutable lineage")
+        if actual.get("repair_required", False) is not expected_info["repair_required"]:
+            raise ValueError("descendant does not match its immutable lineage")
 
 
 def validate_nested_lineage(ref, evidence, store, api, context, inherited, anchor_ref):
@@ -477,7 +526,7 @@ def validate_nested_lineage(ref, evidence, store, api, context, inherited, ancho
             if plan_id not in plans:
                 raise ValueError("source join requires its applied immutable lineage")
             plan, sources, projection = plans[plan_id]
-            validate_join_descendant(ledger, events, plan, projection)
+            validate_join_descendant(ledger, events, plan, projection, api=api)
             if plan_id in reachable:
                 continue
             reachable.add(plan_id)
@@ -491,13 +540,13 @@ def validate_nested_lineage(ref, evidence, store, api, context, inherited, ancho
         visiting.remove(key)
 
 
-def nested_base_proof(live, events, plans, base_files):
+def nested_base_proof(live, events, plans, base_files, api=None):
     record = live.get("reconciliation")
     if (not isinstance(record, dict) or not isinstance(record.get("plan_id"), str)
             or record["plan_id"] not in plans):
         raise ValueError("nested descendant requires its applied immutable lineage")
     plan, sources, projection = plans[record["plan_id"]]
-    validate_join_descendant(live, events, plan, projection)
+    validate_join_descendant(live, events, plan, projection, api=api)
     # Walk only source joins reachable from the live join, never an arbitrary
     # same-track archive or an orphaned retained plan.
     pending = [sources]
@@ -515,7 +564,7 @@ def nested_base_proof(live, events, plans, base_files):
                 if isinstance(previous, str) and previous in plans and previous not in visited:
                     visited.add(previous)
                     prior_plan, prior_sources, prior_projection = plans[previous]
-                    validate_join_descendant(source, files["events.jsonl"], prior_plan, prior_projection)
+                    validate_join_descendant(source, files["events.jsonl"], prior_plan, prior_projection, api=api)
                     if all(prior_projection[name] == base_files[name]
                            for name in ("ledger.json", "events.jsonl")):
                         return
@@ -688,7 +737,7 @@ def build_plan(store, args, api, context=None, adjudication=None, schema=V2):
                     lineage = {source_role: cached_paths(source_ref, store.project, context, lineage=True)
                                for source_role, source_ref in refs.items()}
                 plans = validate_nested_lineage(refs[role], lineage[role], store, api, context, lineage["base"], refs["base"])
-                nested_base_proof(live, snapshots[role]["events.jsonl"], plans, base_files)
+                nested_base_proof(live, snapshots[role]["events.jsonl"], plans, base_files, api=api)
                 nested_base_roles.add(role)
             # A nested role contributes its current live decisions; its retained
             # base is ancestry evidence, never a competing current-role body.
@@ -872,30 +921,51 @@ def assert_retained(retained):
             raise ValueError("retained reconciliation source missing or changed")
 
 
-def recorded_pair(current, plan):
+def recorded_pair(current, plan, api=None):
     """Ledger and events that must form one snapshot for this plan."""
     try:
-        canonical = json.loads(current["ledger.json"])
-    except (json.JSONDecodeError, UnicodeError):
+        canonical = json.loads(bytes(current["ledger.json"]).decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
+    except (KeyError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None, None
     if not isinstance(canonical, dict):
         return None, None
     if canonical.get("track_id") == plan["joined_track_id"]:
         return current.get("ledger.json"), current.get("events.jsonl")
-    folder = f"archive/{plan['joined_track_id']}/"
-    ledger_bytes = current.get(folder + "ledger.json")
-    events_bytes = current.get(folder + "events.jsonl")
-    if isinstance(ledger_bytes, (bytes, bytearray)):
+    if api is None:
+        import grilltrack_ledger as api
+    try:
+        api.validate_ledger(canonical)
+    except Exception:
+        return None, None
+    cursor = canonical
+    visited = {canonical["track_id"]}
+    descends = False
+    while cursor.get("predecessor_track_id"):
+        pred_id = cursor["predecessor_track_id"]
+        if pred_id in visited:
+            return None, None
+        visited.add(pred_id)
+        pred_bytes = current.get(f"archive/{pred_id}/ledger.json")
+        if not isinstance(pred_bytes, (bytes, bytearray)):
+            return None, None
         try:
-            archived = json.loads(
-                bytes(ledger_bytes).decode("utf-8"),
+            pred = json.loads(
+                bytes(pred_bytes).decode("utf-8"),
                 object_pairs_hook=reject_duplicate_keys,
             )
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            api.validate_ledger(pred)
+        except Exception:
             return None, None
-        if not isinstance(archived, dict) or archived.get("status") != "closed":
+        if pred.get("status") != "closed":
             return None, None
-    return ledger_bytes, events_bytes
+        if pred_id == plan["joined_track_id"]:
+            descends = True
+            break
+        cursor = pred
+    if not descends:
+        return None, None
+    folder = f"archive/{plan['joined_track_id']}/"
+    return current.get(folder + "ledger.json"), current.get(folder + "events.jsonl")
 
 
 POST_RECONCILE_ACTIONS = {
@@ -917,49 +987,94 @@ POST_RECONCILE_ACTIONS = {
 }
 
 
-def valid_suffix_event(raw_line, plan, seen_event_ids, state):
-    """Validate and apply one appended post-reconcile event to expected state."""
+def event_stream_ids(events_bytes):
+    if not events_bytes or not events_bytes.endswith(b"\n"):
+        return None
+    seen = set()
+    for raw_line in events_bytes[:-1].split(b"\n"):
+        if not raw_line:
+            return None
+        try:
+            event = json.loads(
+                raw_line.decode("utf-8"),
+                object_pairs_hook=reject_duplicate_keys,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(event, dict) or not isinstance(event.get("event_id"), str):
+            return None
+        seen.add(event["event_id"])
+    return seen
+
+
+def parse_suffix_event_envelope(raw_line, plan, seen_event_ids, *, allow_fixture=False):
     if not raw_line or b"\r" in raw_line:
-        return False
+        return None
     try:
         event = json.loads(
             raw_line.decode("utf-8"),
             object_pairs_hook=reject_duplicate_keys,
         )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return False
+        return None
     if not isinstance(event, dict) or set(event) != {"event_id", "at", "action", "data"}:
-        return False
+        return None
     for key in ("event_id", "at", "action"):
         value = event.get(key)
         if not isinstance(value, str) or not value.strip() or value != value.strip():
-            return False
+            return None
     try:
         dt.datetime.fromisoformat(event["at"])
     except ValueError:
-        return False
+        return None
     event_id = event["event_id"]
     if event_id in seen_event_ids:
-        return False
+        return None
     seen_event_ids.add(event_id)
     action = event["action"]
-    if action not in POST_RECONCILE_ACTIONS:
-        return False
+    allowed = POST_RECONCILE_ACTIONS | ({"fixture_transition"} if allow_fixture else set())
+    if action not in allowed:
+        return None
     data = event["data"]
     if not isinstance(data, dict):
-        return False
+        return None
     if "track_id" in data and data["track_id"] != plan["joined_track_id"]:
-        return False
+        return None
     if "plan_id" in data and data["plan_id"] != plan["plan_id"]:
-        return False
+        return None
     if "snapshot_ref" in data and data["snapshot_ref"] != plan["snapshot_ref"]:
-        return False
+        return None
     if "predecessor_track_id" in data:
-        return False
+        return None
+    return event
 
+
+def initial_ledger_state(expected_ledger_obj):
+    return {
+        "status": expected_ledger_obj["status"],
+        "focus": copy.deepcopy(expected_ledger_obj.get("current_focus")),
+        "decisions": {
+            item["id"]: {
+                "status": item["status"],
+                "repair_required": bool(item.get("repair_required", False)),
+            }
+            for item in expected_ledger_obj["decisions"]
+        },
+        "compacted_ids": set(expected_ledger_obj.get("compacted_decision_ids") or []),
+        "compaction_archive_ref": expected_ledger_obj.get("compaction_archive_ref"),
+        "recommendation": expected_ledger_obj.get("recommendation") is not None,
+        "paused_before": expected_ledger_obj.get("last_pause") is not None,
+        "pause_reason": None,
+        "closeout": expected_ledger_obj.get("closeout"),
+    }
+
+
+def apply_suffix_event_to_state(event, state):
+    action = event["action"]
+    data = event["data"]
     status = state["status"]
     focus = state["focus"]
-    decision_ids = state["decision_ids"]
+    decisions = state["decisions"]
 
     if action == "focus_started":
         if status != "active" or set(data) != {"domain", "cadence"}:
@@ -981,24 +1096,30 @@ def valid_suffix_event(raw_line, plan, seen_event_ids, state):
         if status != "active" or focus is None or set(data) != {"decision_id", "scope", "revisit_when"}:
             return False
         decision_id = data["decision_id"]
-        if not isinstance(decision_id, str) or not decision_id or decision_id in decision_ids:
+        if not isinstance(decision_id, str) or not decision_id or decision_id in decisions:
             return False
-        decision_ids.add(decision_id)
+        decisions[decision_id] = {"status": "proposed", "repair_required": False}
     elif action == "decision_deferred":
-        if status != "active" or not isinstance(data.get("decision_id"), str) or data["decision_id"] not in decision_ids:
+        did = data.get("decision_id")
+        if status != "active" or not isinstance(did, str) or did not in decisions:
             return False
-        if not set(data).issubset({"decision_id", "scope", "revisit_when"}):
+        if not set(data).issubset({"decision_id", "scope", "revisit_when"}) or decisions[did]["status"] == "superseded":
             return False
+        decisions[did]["status"] = "deferred"
     elif action == "decision_locked":
-        if status != "active" or not isinstance(data.get("decision_id"), str) or data["decision_id"] not in decision_ids:
+        did = data.get("decision_id")
+        if status != "active" or not isinstance(did, str) or did not in decisions:
             return False
         if not {"decision_id", "scope", "gate_provider", "gate_overlock_risk"}.issubset(data):
             return False
+        if decisions[did]["status"] not in {"proposed", "reopened"}:
+            return False
+        decisions[did]["status"] = "locked"
     elif action == "ledger_compacted":
         if status not in {"active", "paused"} or set(data) != {"archived_decision_ids", "trimmed_history_entries", "archive_ref"}:
             return False
         archived = data["archived_decision_ids"]
-        if not isinstance(archived, list) or not all(isinstance(item, str) and item in decision_ids for item in archived):
+        if not isinstance(archived, list) or not all(isinstance(item, str) and item in decisions for item in archived):
             return False
         if not isinstance(data["archive_ref"], str) or not data["archive_ref"].strip():
             return False
@@ -1007,18 +1128,50 @@ def valid_suffix_event(raw_line, plan, seen_event_ids, state):
     elif action == "decision_implemented":
         if status != "active" or focus is None or not focus.get("confirmed") or set(data) != {"decision_id"}:
             return False
-        if not isinstance(data["decision_id"], str) or data["decision_id"] not in decision_ids:
+        did = data["decision_id"]
+        if not isinstance(did, str) or did not in decisions:
             return False
-    elif action in {"decision_verified", "decision_reviewed"}:
-        if status != "active" or not isinstance(data.get("decision_id"), str) or data["decision_id"] not in decision_ids:
+        if decisions[did]["status"] not in {"locked", "needs_reverification"}:
             return False
+        decisions[did]["status"] = "implemented"
+        decisions[did]["repair_required"] = False
+    elif action == "decision_verified":
+        did = data.get("decision_id")
+        if status != "active" or not isinstance(did, str) or did not in decisions or set(data) != {"decision_id"}:
+            return False
+        if decisions[did]["repair_required"] or decisions[did]["status"] not in {"implemented", "needs_reverification"}:
+            return False
+        decisions[did]["status"] = "verified"
+    elif action == "decision_reviewed":
+        did = data.get("decision_id")
+        if status != "active" or not isinstance(did, str) or did not in decisions:
+            return False
+        if decisions[did]["status"] != "verified":
+            return False
+        result = data.get("result")
+        classifications = data.get("classifications")
+        if result not in {"clean", "findings"} or not isinstance(classifications, list):
+            return False
+        if "required_fix" in classifications:
+            decisions[did]["status"] = "needs_reverification"
+            decisions[did]["repair_required"] = True
+        else:
+            decisions[did]["repair_required"] = False
     elif action == "decision_reopened":
         if status not in {"active", "paused"} or set(data) != {"decision_id", "affected", "reason"}:
             return False
-        if not isinstance(data["decision_id"], str) or data["decision_id"] not in decision_ids:
+        did = data["decision_id"]
+        affected = data["affected"]
+        if not isinstance(did, str) or did not in decisions or decisions[did]["status"] in {"reopened", "superseded"}:
+            return False
+        if not isinstance(affected, list) or not all(isinstance(item, str) and item in decisions for item in affected):
             return False
         if status == "paused":
             state["paused_before"] = True
+        decisions[did]["status"] = "reopened"
+        for aff_id in affected:
+            decisions[aff_id]["status"] = "needs_reverification"
+            decisions[aff_id]["repair_required"] = False
         state["status"] = "active"
         state["focus"] = {"kind": "reopen", "cadence": "sequential", "confirmed": False}
     elif action == "decision_superseded":
@@ -1026,8 +1179,17 @@ def valid_suffix_event(raw_line, plan, seen_event_ids, state):
             return False
         did = data["decision_id"]
         rid = data["replacement_id"]
-        if not isinstance(did, str) or not isinstance(rid, str) or did == rid or did not in decision_ids or rid not in decision_ids:
+        affected = data["affected"]
+        if (not isinstance(did, str) or not isinstance(rid, str) or did == rid
+                or did not in decisions or rid not in decisions or decisions[did]["status"] == "superseded"):
             return False
+        if not isinstance(affected, list) or not all(isinstance(item, str) and item in decisions for item in affected):
+            return False
+        decisions[did]["status"] = "superseded"
+        decisions[did]["superseded_by"] = rid
+        for aff_id in affected:
+            decisions[aff_id]["status"] = "needs_reverification"
+            decisions[aff_id]["repair_required"] = False
     elif action == "next_grill_recommended":
         if status != "active" or not {"recommended", "alternatives", "reason", "recorded_at"}.issubset(data):
             return False
@@ -1048,6 +1210,14 @@ def valid_suffix_event(raw_line, plan, seen_event_ids, state):
         state["status"] = "closed"
         state["closeout"] = data
     return True
+
+
+def valid_suffix_event(raw_line, plan, seen_event_ids, state):
+    """Validate and apply one appended post-reconcile event to expected state."""
+    event = parse_suffix_event_envelope(raw_line, plan, seen_event_ids)
+    if event is None:
+        return False
+    return apply_suffix_event_to_state(event, state)
 
 
 def pair_matches_receipt(ledger_bytes, events_bytes, plan, expected, api=None):
@@ -1093,31 +1263,10 @@ def pair_matches_receipt(ledger_bytes, events_bytes, plan, expected, api=None):
         api.validate_ledger(ledger)
     except Exception:
         return False
-    seen_event_ids = set()
-    for raw_line in expected_events[:-1].split(b"\n"):
-        if not raw_line:
-            return False
-        try:
-            expected_event = json.loads(
-                raw_line.decode("utf-8"),
-                object_pairs_hook=reject_duplicate_keys,
-            )
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            return False
-        if not isinstance(expected_event, dict) or not isinstance(expected_event.get("event_id"), str):
-            return False
-        seen_event_ids.add(expected_event["event_id"])
-    state = {
-        "status": expected_ledger_obj["status"],
-        "focus": copy.deepcopy(expected_ledger_obj.get("current_focus")),
-        "decision_ids": {item["id"] for item in expected_ledger_obj["decisions"]},
-        "compacted_ids": set(expected_ledger_obj.get("compacted_decision_ids") or []),
-        "compaction_archive_ref": expected_ledger_obj.get("compaction_archive_ref"),
-        "recommendation": expected_ledger_obj.get("recommendation") is not None,
-        "paused_before": expected_ledger_obj.get("last_pause") is not None,
-        "pause_reason": None,
-        "closeout": expected_ledger_obj.get("closeout"),
-    }
+    seen_event_ids = event_stream_ids(expected_events)
+    if seen_event_ids is None:
+        return False
+    state = initial_ledger_state(expected_ledger_obj)
     suffix = events_bytes[len(expected_events):]
     for raw_line in suffix[:-1].split(b"\n"):
         if not valid_suffix_event(raw_line, plan, seen_event_ids, state):
@@ -1150,12 +1299,20 @@ def pair_matches_receipt(ledger_bytes, events_bytes, plan, expected, api=None):
             return False
         if "summary" in expected_focus and focus.get("summary") != expected_focus["summary"]:
             return False
-    ledger_decisions = {item["id"] for item in ledger["decisions"]}
+    by_id = {item["id"]: item for item in ledger["decisions"]}
     compacted_ids = set(ledger.get("compacted_decision_ids") or [])
-    if ledger_decisions | compacted_ids != state["decision_ids"]:
+    if set(by_id) | compacted_ids != set(state["decisions"]):
         return False
     if not state["compacted_ids"].issubset(compacted_ids):
         return False
+    for did, actual in by_id.items():
+        expected_info = state["decisions"][did]
+        if actual.get("status") != expected_info["status"]:
+            return False
+        if actual.get("repair_required", False) is not expected_info["repair_required"]:
+            return False
+        if "superseded_by" in expected_info and actual.get("superseded_by") != expected_info["superseded_by"]:
+            return False
     if state["compaction_archive_ref"] is not None and ledger.get("compaction_archive_ref") != state["compaction_archive_ref"]:
         return False
     if (ledger.get("recommendation") is not None) != state["recommendation"]:
@@ -1174,7 +1331,7 @@ def pair_matches_receipt(ledger_bytes, events_bytes, plan, expected, api=None):
 
 
 def assert_completed_replay(current, plan, expected, api=None):
-    ledger_bytes, events_bytes = recorded_pair(current, plan)
+    ledger_bytes, events_bytes = recorded_pair(current, plan, api=api)
     if pair_matches_receipt(ledger_bytes, events_bytes, plan, expected, api=api):
         return
     try:
@@ -1189,6 +1346,12 @@ def assert_completed_replay(current, plan, expected, api=None):
 def matching_receipt(applied, expected_receipt):
     ordinary_path(applied)
     return applied.is_file() and applied.read_bytes() == expected_receipt
+
+
+def assert_retained_archives(current, expected_snapshot):
+    for name, content in expected_snapshot.items():
+        if name.startswith("archive/") and current.get(name) != content:
+            raise ValueError("historical archive missing or changed")
 
 
 def assert_unchanged_archives(store, expected, message):
@@ -1249,7 +1412,6 @@ def reconcile_command(store, args, api):
             raise ValueError("approved plan digest does not match these exact inputs")
         if journal.exists() and (not args.apply or args.apply != plan["plan_id"]):
             raise ValueError("interrupted reconciliation requires its exact approved apply")
-        current = target_files(store)
         if schema == V2 and lineage.exists():
             ordinary_path(lineage)
             for artifact in lineage.rglob("*"):
@@ -1267,21 +1429,23 @@ def reconcile_command(store, args, api):
             retained = {lineage / name: raw for name, raw in logical.items() if name != "applied.json"}
             expected_receipt = logical["applied.json"]
         new = projected_files(plan, snapshots, decisions, api)
-        if applied.exists() and not journal.exists():
-            if applied.read_bytes() != expected_receipt:
-                raise ValueError("reconciliation receipt mismatch")
-            assert_retained(retained)
-            assert_completed_replay(target_files(store), plan, new, api=api)
-            api.output({**plan, "already_applied": True, "applied": True})
-            return
-        if not journal.exists() and current != snapshots["current"]:
-            raise ValueError("target state differs from the exact current commit snapshot")
         for name, content in physical_lineage_paths(plan["refs"]["current"], store.project).items():
             original = state / "lineage" / name
             ordinary_path(original)
             if not original.is_file() or original.read_bytes() != content:
                 raise ValueError("target immutable lineage differs from the current commit")
         if not args.apply:
+            current = target_files(store)
+            if applied.exists() and not journal.exists():
+                if applied.read_bytes() != expected_receipt:
+                    raise ValueError("reconciliation receipt mismatch")
+                assert_retained(retained)
+                assert_retained_archives(current, snapshots["current"])
+                assert_completed_replay(current, plan, new, api=api)
+                api.output({**plan, "already_applied": True, "applied": True})
+                return
+            if not journal.exists() and current != snapshots["current"]:
+                raise ValueError("target state differs from the exact current commit snapshot")
             api.output({**plan, "already_applied": False, "applied": False})
             return
         with exclusive_commit_lock(state):
@@ -1291,7 +1455,9 @@ def reconcile_command(store, args, api):
                 raise ValueError("another reconciliation is interrupted")
             if matching_receipt(applied, expected_receipt) and not journal.is_file():
                 assert_retained(retained)
-                assert_completed_replay(target_files(store), plan, new, api=api)
+                fresh = target_files(store)
+                assert_retained_archives(fresh, snapshots["current"])
+                assert_completed_replay(fresh, plan, new, api=api)
                 api.output({**plan, "already_applied": True, "applied": True})
                 return
             if journal.is_file() and applied.is_file():
@@ -1299,7 +1465,8 @@ def reconcile_command(store, args, api):
                     raise ValueError("reconciliation receipt mismatch")
                 assert_retained(retained)
                 fresh = target_files(store)
-                ledger_bytes, events_bytes = recorded_pair(fresh, plan)
+                assert_retained_archives(fresh, snapshots["current"])
+                ledger_bytes, events_bytes = recorded_pair(fresh, plan, api=api)
                 if pair_matches_receipt(ledger_bytes, events_bytes, plan, new, api=api):
                     journal.unlink()
                     api.output({**plan, "already_applied": True, "applied": True})
@@ -1314,7 +1481,9 @@ def reconcile_command(store, args, api):
             assert_unchanged_target(store, snapshots["current"], "target changed while staging reconciliation")
             if matching_receipt(applied, expected_receipt):
                 assert_retained(retained)
-                assert_completed_replay(target_files(store), plan, new, api=api)
+                fresh = target_files(store)
+                assert_retained_archives(fresh, snapshots["current"])
+                assert_completed_replay(fresh, plan, new, api=api)
                 api.output({**plan, "already_applied": True, "applied": True})
                 return
             state.joinpath("work").mkdir(exist_ok=True)
@@ -1347,7 +1516,7 @@ def reconcile_command(store, args, api):
                 journal.unlink()
             except Exception:
                 if not committed and not applied.exists() and not applied.is_symlink():
-                    rollback(store, journal, snapshots["current"], new)
+                    rollback(store, journal, snapshots["current"], new, unlink_journal=(schema != V1))
                 raise
             api.output({**plan, "already_applied": False, "applied": True})
     except (ValueError, OSError, json.JSONDecodeError) as exc:

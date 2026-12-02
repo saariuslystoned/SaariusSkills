@@ -1810,6 +1810,141 @@ class CommitSerializationTests(unittest.TestCase):
         self.assertEqual((state / "ledger.json").read_bytes(), projection["ledger.json"])
         self.assertEqual((state / "events.jsonl").read_bytes(), projection["events.jsonl"])
 
+    def test_v1_recovery_caught_failure_preserves_marker_and_recovers(self):
+        case = self.case
+        old = self.legacy_applied(case)
+        state = case.project / ".grilltrack"
+        projection = {name: (state / name).read_bytes() for name in ("ledger.json", "events.jsonl")}
+        (state / "lineage" / old["plan_id"] / "applied.json").unlink()
+        (state / "ledger.json").write_bytes(self.git_file("ledger.json"))
+        journal = state / "work/reconcile-transaction.json"
+        journal.write_text(json.dumps({"plan_id": old["plan_id"]}), encoding="utf-8")
+
+        failed = case.reconcile("--apply", old["plan_id"], failpoint="reconcile_after_events")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertTrue(journal.is_file())
+        self.assertEqual((state / "ledger.json").read_bytes(), self.git_file("ledger.json"))
+        self.assertEqual((state / "events.jsonl").read_bytes(), self.git_file("events.jsonl"))
+
+        recovered = case.reconcile("--apply", old["plan_id"])
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(json.loads(recovered.stdout)["schema"], "grilltrack/reconcile/v1")
+        self.assertFalse(journal.exists())
+        self.assertEqual((state / "ledger.json").read_bytes(), projection["ledger.json"])
+        self.assertEqual((state / "events.jsonl").read_bytes(), projection["events.jsonl"])
+
+    def test_replay_refuses_mismatched_decision_status_in_both_directions(self):
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        decision_id = plan["decision_ids"][0]
+        self.assertEqual(case.cli("focus", "--domain", "integration", "--cadence", "sequential").returncode, 0)
+        focus_only_ledger = (state / "ledger.json").read_bytes()
+        focus_only_events = (state / "events.jsonl").read_bytes()
+        self.assertEqual(case.cli("confirm", "--summary", "confirmed").returncode, 0)
+        self.assertEqual(case.cli("implement", "--id", decision_id, "--ref", "fixture:impl").returncode, 0)
+        self.assertEqual(case.cli("verify", "--id", decision_id, "--ref", "fixture:verify").returncode, 0)
+        verified_ledger = (state / "ledger.json").read_bytes()
+        verified_events = (state / "events.jsonl").read_bytes()
+
+        ok = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue(json.loads(ok.stdout)["already_applied"])
+
+        (state / "events.jsonl").write_bytes(focus_only_events)
+        refused_missing_verify = case.reconcile("--apply", plan["plan_id"])
+        self.assertNotEqual(refused_missing_verify.returncode, 0)
+        self.assertIn("applied ledger and events do not match the receipt snapshot", refused_missing_verify.stderr)
+
+        (state / "ledger.json").write_bytes(focus_only_ledger)
+        (state / "events.jsonl").write_bytes(verified_events)
+        refused_unverified_ledger = case.reconcile("--apply", plan["plan_id"])
+        self.assertNotEqual(refused_unverified_ledger.returncode, 0)
+        self.assertIn("applied ledger and events do not match the receipt snapshot", refused_unverified_ledger.stderr)
+
+    def test_forward_recovery_refuses_missing_historical_archive(self):
+        import shutil
+        _, reconcile = retention_modules()
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        journal = state / "work/reconcile-transaction.json"
+        journal_bytes = reconcile.encoded({"plan_id": plan["plan_id"]})
+        journal.write_bytes(journal_bytes)
+        shutil.rmtree(state / "archive/historical-0")
+
+        refused = case.reconcile("--apply", plan["plan_id"])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("historical archive missing or changed", refused.stderr)
+        self.assertTrue(journal.is_file())
+        self.assertEqual(journal.read_bytes(), journal_bytes)
+
+    def test_replay_refuses_closed_archive_with_unrelated_or_invalid_canonical(self):
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        for did in plan["decision_ids"]:
+            self.assertEqual(case.cli("defer", "--id", did, "--reason", "deferred for closeout").returncode, 0)
+        self.assertEqual(
+            case.cli("close", "--confirmed-by", "user", "--reason", "done", "--summary", "done").returncode,
+            0,
+        )
+        self.assertEqual(case.cli("new", "--title", "Post-join successor").returncode, 0)
+
+        state = case.project / ".grilltrack"
+        successor_ledger = (state / "ledger.json").read_bytes()
+        valid_archived_replay = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(valid_archived_replay.returncode, 0, valid_archived_replay.stderr)
+        self.assertTrue(json.loads(valid_archived_replay.stdout)["already_applied"])
+
+        for bad_canonical in (self.git_file("ledger.json"), b"{}\n"):
+            (state / "ledger.json").write_bytes(bad_canonical)
+            refused = case.reconcile("--apply", plan["plan_id"])
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("applied track absent from current target history", refused.stderr)
+        (state / "ledger.json").write_bytes(successor_ledger)
+
+    def test_nested_join_descendant_refuses_unextended_stream_with_modified_ledger(self):
+        _, reconcile = retention_modules()
+        import grilltrack_ledger as api
+
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        initial_events = (state / "events.jsonl").read_bytes()
+        decision_id = plan["decision_ids"][0]
+        self.assertEqual(case.cli("focus", "--domain", "integration", "--cadence", "sequential").returncode, 0)
+        focus_events = (state / "events.jsonl").read_bytes()
+        self.assertEqual(case.cli("confirm", "--summary", "confirmed").returncode, 0)
+        self.assertEqual(case.cli("implement", "--id", decision_id, "--ref", "fixture:impl").returncode, 0)
+        self.assertEqual(case.cli("verify", "--id", decision_id, "--ref", "fixture:verify").returncode, 0)
+        verified_ledger = json.loads((state / "ledger.json").read_text())
+        projection = {
+            "ledger.json": json.dumps({**verified_ledger, "current_focus": None}, indent=2, sort_keys=True).encode(),
+            "events.jsonl": initial_events,
+        }
+        args = SimpleNamespace(
+            base_ref=case.base,
+            current_ref=case.current,
+            incoming_ref=case.incoming,
+            title="Composed fixture",
+            adjudication_file=None,
+        )
+        built_plan, sources, decisions, _ = reconcile.build_plan(
+            api.Store(str(case.project)), args, api, schema=reconcile.V2,
+        )
+        projection = reconcile.projected_files(built_plan, sources, decisions, api)
+        for bad_events in (initial_events, focus_events):
+            with self.assertRaises(ValueError):
+                reconcile.validate_join_descendant(verified_ledger, bad_events, built_plan, projection, api=api)
+
     def legacy_applied(self, case):
         _, reconcile = retention_modules()
         import grilltrack_ledger as api
