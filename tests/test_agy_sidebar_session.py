@@ -183,10 +183,186 @@ class AgySessionUnitTests(unittest.TestCase):
         self.assertTrue(summary["3p-weekly"]["disabled"])
 
     def test_model_aliases(self) -> None:
-        self.assertEqual(self.mod.resolve_model_id("opus"), "claude-opus-5-5-high")
-        self.assertEqual(self.mod.resolve_model_id("sonnet-medium"), "claude-sonnet-5-5-medium")
-        self.assertEqual(self.mod.resolve_model_id("argon"), "gemini-4-argon-high")
-        self.assertEqual(self.mod.resolve_model_id("flash"), "flash")
+        expected = {
+            # Orchestrators
+            "orchestrator-neon": "gemini-pro-orchestrator-neon",
+            "orch-neon": "gemini-pro-orchestrator-neon",
+            "neon-orchestrator": "gemini-pro-orchestrator-neon",
+            "orchestrator": "gemini-pro-orchestrator",
+            "orchestrator-carbon": "gemini-pro-orchestrator",
+            "orch-carbon": "gemini-pro-orchestrator",
+            "carbon-orchestrator": "gemini-pro-orchestrator",
+            "orchestrator-argon": "gemini-pro-orchestrator-argon",
+            "orch-argon": "gemini-pro-orchestrator-argon",
+            "argon-orchestrator": "gemini-pro-orchestrator-argon",
+            # Gemini 4 tiers
+            "neon": "gemini-4-neon-high",
+            "neon-high": "gemini-4-neon-high",
+            "neon-xhigh": "gemini-4-neon-xhigh",
+            "neon-medium": "gemini-4-neon-medium",
+            "neon-low": "gemini-4-neon-low",
+            "hydrogen": "gemini-4-hydrogen-high",
+            "hydrogen-high": "gemini-4-hydrogen-high",
+            "hydrogen-xhigh": "gemini-4-hydrogen-xhigh",
+            "hydrogen-medium": "gemini-4-hydrogen-medium",
+            "hydrogen-low": "gemini-4-hydrogen-low",
+            "carbon": "gemini-4-carbon-high",
+            "carbon-high": "gemini-4-carbon-high",
+            "carbon-medium": "gemini-4-carbon-medium",
+            "carbon-low": "gemini-4-carbon-low",
+            "argon": "gemini-4-argon-high",
+            "argon-high": "gemini-4-argon-high",
+            "argon-medium": "gemini-4-argon-medium",
+            "argon-low": "gemini-4-argon-low",
+            # Existing Claude aliases & passthrough tiers/exact IDs
+            "opus": "claude-opus-5-5-high",
+            "sonnet-medium": "claude-sonnet-5-5-medium",
+            "pro": "pro",
+            "flash": "flash",
+            "flash_lite": "flash_lite",
+            "gemini-4-neon-high": "gemini-4-neon-high",
+        }
+        for alias, target in expected.items():
+            self.assertEqual(self.mod.resolve_model_id(alias), target, alias)
+        self.assertEqual(self.mod.resolve_model_id("  ORCH-NEON  "), "gemini-pro-orchestrator-neon")
+        self.assertIsNone(self.mod.resolve_model_id("   "))
+
+    def test_swarm_tiered_prompt_idempotency_and_policy_contents(self) -> None:
+        plain = self.mod.build_swarm_tiered_prompt("Ship feature X")
+        self.assertTrue(plain.startswith("/swarm [Swarm 3-Tier Policy]\n"))
+        self.assertIn('model:"gemini-4-hydrogen-high"', plain)
+        self.assertIn('workspace:"share"', plain)
+        self.assertIn('model:"gemini-4-neon-high"', plain)
+        self.assertIn('swarm{action:"model", name:"<worker>", model:"gemini-4-neon-high"}', plain)
+        self.assertTrue(plain.endswith("\n\nShip feature X"))
+
+        # Leading /swarm prefix (with space or newline) is not duplicated.
+        self.assertEqual(self.mod.build_swarm_tiered_prompt("/swarm Ship feature X"), plain)
+        self.assertEqual(self.mod.build_swarm_tiered_prompt("  /swarm\n  Ship feature X"), plain)
+        # Re-wrapping an already-rendered policy prompt is idempotent.
+        self.assertEqual(self.mod.build_swarm_tiered_prompt(plain), plain)
+        # Non-boundary /swarm-foo is preserved as task text.
+        non_prefix = self.mod.build_swarm_tiered_prompt("/swarm-helper verify")
+        self.assertTrue(non_prefix.startswith("/swarm [Swarm 3-Tier Policy]\n"))
+        self.assertTrue(non_prefix.endswith("\n\n/swarm-helper verify"))
+
+    def test_swarm_tiered_model_defaults_overrides_and_validation(self) -> None:
+        parser = self.mod.build_parser()
+
+        ns_default = parser.parse_args(["new", "--swarm-tiered", "--prompt", "Task A"])
+        prep_default = self.mod.prepare_new_request(ns_default)
+        self.assertEqual(prep_default["model"], "gemini-pro-orchestrator-neon")
+        self.assertEqual(
+            prep_default["swarm_config"],
+            {
+                "coordinatorModel": "gemini-pro-orchestrator-neon",
+                "authorModel": "gemini-4-hydrogen-high",
+                "verifierModel": "gemini-4-neon-high",
+            },
+        )
+
+        # --swarm-tiered --swarm-xhigh and standalone --swarm-xhigh default to neon-xhigh.
+        for argv in (
+            ["new", "--swarm-tiered", "--swarm-xhigh", "--prompt", "Task B"],
+            ["new", "--swarm-xhigh", "--prompt", "Task B"],
+        ):
+            prep_xhigh = self.mod.prepare_new_request(parser.parse_args(argv))
+            self.assertEqual(prep_xhigh["model"], "gemini-4-neon-xhigh")
+            self.assertTrue(prep_xhigh["swarm_tiered"])
+
+        # Explicit --model takes precedence over --swarm-tiered and --swarm-xhigh.
+        ns_override = parser.parse_args(
+            [
+                "new",
+                "--swarm-tiered",
+                "--swarm-xhigh",
+                "--model",
+                "opus",
+                "--swarm-author-model",
+                "carbon",
+                "--swarm-verifier-model",
+                "neon-xhigh",
+                "--prompt",
+                "Task C",
+            ]
+        )
+        prep_override = self.mod.prepare_new_request(ns_override)
+        self.assertEqual(prep_override["model"], "claude-opus-5-5-high")
+        self.assertEqual(prep_override["swarm_config"]["authorModel"], "gemini-4-carbon-high")
+        self.assertEqual(prep_override["swarm_config"]["verifierModel"], "gemini-4-neon-xhigh")
+        self.assertIn('model:"gemini-4-carbon-high"', prep_override["prompt"])
+        self.assertIn('model:"gemini-4-neon-xhigh"', prep_override["prompt"])
+
+        # Worker model overrides without --swarm-tiered/--swarm-xhigh fail fast.
+        with self.assertRaises(RuntimeError):
+            self.mod.prepare_new_request(
+                parser.parse_args(["new", "--swarm-author-model", "carbon", "--prompt", "Task D"])
+            )
+        with self.assertRaises(RuntimeError):
+            self.mod.prepare_new_request(
+                parser.parse_args(
+                    ["new", "--swarm-tiered", "--swarm-verifier-model", "  ", "--prompt", "Task E"]
+                )
+            )
+
+    def test_dry_run_local_and_remote_without_live_daemon_or_ssh(self) -> None:
+        cfg = {
+            "path": "/tmp/cfg.json",
+            "exists": False,
+            "default_project": "core-app",
+            "hosts": ["local"],
+            "ssh_timeout": 10,
+        }
+        with (
+            mock.patch.object(self.mod, "load_config", return_value=cfg),
+            mock.patch.object(self.mod, "run_agentapi", side_effect=AssertionError("must not run")),
+            mock.patch.object(self.mod, "list_projects", side_effect=AssertionError("must not run")),
+            mock.patch.object(self.mod, "run_remote", side_effect=AssertionError("must not ssh")),
+        ):
+            buf_local = io.StringIO()
+            with contextlib.redirect_stdout(buf_local):
+                rc_local = self.mod.main(
+                    ["new", "--swarm-tiered", "--title", "Dry Local", "--prompt", "Build Y", "--dry-run"]
+                )
+            self.assertEqual(rc_local, 0)
+            out_local = json.loads(buf_local.getvalue())
+            self.assertTrue(out_local["dryRun"])
+            self.assertEqual(out_local["host"], "local")
+            self.assertEqual(out_local["project"], "core-app")
+            self.assertEqual(out_local["model"], "gemini-pro-orchestrator-neon")
+            self.assertTrue(out_local["swarmTiered"])
+            self.assertIn("--model=gemini-pro-orchestrator-neon", out_local["agentapiArgs"])
+            self.assertTrue(out_local["prompt"].startswith("/swarm [Swarm 3-Tier Policy]\n"))
+
+            buf_remote = io.StringIO()
+            with contextlib.redirect_stdout(buf_remote):
+                rc_remote = self.mod.main(
+                    [
+                        "--host",
+                        "node-a",
+                        "new",
+                        "--swarm-tiered",
+                        "--swarm-xhigh",
+                        "--prompt",
+                        "/swarm Build Z",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc_remote, 0)
+            out_remote = json.loads(buf_remote.getvalue())
+            self.assertTrue(out_remote["dryRun"])
+            self.assertEqual(out_remote["host"], "node-a")
+            self.assertEqual(out_remote["model"], "gemini-4-neon-xhigh")
+            self.assertIn("--model", out_remote["remoteArgs"])
+            self.assertIn("gemini-4-neon-xhigh", out_remote["remoteArgs"])
+            self.assertNotIn("--swarm-tiered", out_remote["remoteArgs"])
+            self.assertNotIn("--dry-run", out_remote["remoteArgs"])
+            prompt_idx = out_remote["remoteArgs"].index("--prompt")
+            self.assertEqual(out_remote["remoteArgs"][prompt_idx + 1].count("/swarm "), 1)
+
+            # Even in dry-run, invalid remote hosts are rejected.
+            with self.assertRaises(RuntimeError):
+                self.mod.main(["--host=-oBadOption", "new", "--prompt", "x", "--dry-run"])
 
     def test_new_with_wait_uses_default_project_and_collects_reply(self) -> None:
         projects = [{"id": "proj-uuid-1", "name": "core-app", "folders": []}]
