@@ -1945,6 +1945,156 @@ class CommitSerializationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reconcile.validate_join_descendant(verified_ledger, bad_events, built_plan, projection, api=api)
 
+        paused_ledger = copy.deepcopy(verified_ledger)
+        paused_ledger["status"] = "paused"
+        paused_ledger["pause"] = {"reason": "r", "next_safe_action": "n", "paused_at": NOW, "artifact_refs": []}
+        paused_ledger["decisions"].append(decision("extra-fixture"))
+        with self.assertRaises(ValueError):
+            reconcile.validate_join_descendant(paused_ledger, focus_events + events(900, 1), built_plan, projection, api=api)
+
+    def test_mismatched_preexisting_receipt_fails_before_canonical_writes(self):
+        case = self.case
+        plan = case.plan()
+        state = case.project / ".grilltrack"
+        receipt = state / "lineage" / plan["plan_id"] / "applied.json"
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        wrong_receipt = b'{"wrong":"receipt"}\n'
+        receipt.write_bytes(wrong_receipt)
+        before_ledger = (state / "ledger.json").read_bytes()
+        before_events = (state / "events.jsonl").read_bytes()
+        refused = case.reconcile("--apply", plan["plan_id"])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("reconciliation receipt mismatch", refused.stderr)
+        self.assertEqual((state / "ledger.json").read_bytes(), before_ledger)
+        self.assertEqual((state / "events.jsonl").read_bytes(), before_events)
+        self.assertEqual(receipt.read_bytes(), wrong_receipt)
+        self.assertFalse((state / "work/reconcile-transaction.json").exists())
+
+    def test_replay_enforces_compaction_inherited_fields_dependents_closeout_and_ancestry(self):
+        _, reconcile = retention_modules()
+        import grilltrack_ledger as api
+
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        self.assertEqual(case.cli("focus", "--domain", "integration", "--cadence", "sequential").returncode, 0)
+        focus_ledger = json.loads((state / "ledger.json").read_text())
+        focus_events = (state / "events.jsonl").read_bytes()
+
+        # 1. Moving a decision into compacted_decision_ids without ledger_compacted is refused.
+        silently_compacted = copy.deepcopy(focus_ledger)
+        dropped = silently_compacted["decisions"].pop()
+        silently_compacted["compacted_decision_ids"] = [dropped["id"]]
+        (state / "ledger.json").write_bytes(reconcile.encoded(silently_compacted))
+        self.assertNotEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 0)
+
+        # 2. Mutating an inherited decision's choice untouched by suffix is refused.
+        mutated_choice = copy.deepcopy(focus_ledger)
+        mutated_choice["decisions"][0]["choice"] = "tampered-choice"
+        (state / "ledger.json").write_bytes(reconcile.encoded(mutated_choice))
+        self.assertNotEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 0)
+
+        # 3. Closeout={} paired with empty track_closed data={} is refused.
+        empty_close = copy.deepcopy(focus_ledger)
+        empty_close["decisions"] = [
+            {**d, "status": "deferred", "deferred_reason": "done"} for d in empty_close["decisions"]
+        ]
+        empty_close["status"] = "closed"
+        empty_close["closeout"] = {}
+        empty_close_event = (json.dumps({
+            "action": "track_closed",
+            "at": NOW,
+            "data": {},
+            "event_id": "empty-closeout-1",
+        }, sort_keys=True) + "\n").encode()
+        (state / "ledger.json").write_bytes(reconcile.encoded(empty_close))
+        (state / "events.jsonl").write_bytes(focus_events + empty_close_event)
+        self.assertNotEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 0)
+
+        # 4. Reopen with affected=[] while a dependent is verified is refused.
+        (state / "ledger.json").write_bytes(reconcile.encoded(focus_ledger))
+        (state / "events.jsonl").write_bytes(focus_events)
+        self.assertEqual(case.cli("confirm", "--summary", "ok").returncode, 0)
+        parent_id = plan["decision_ids"][0]
+        self.assertEqual(case.cli("propose", "--id", "dep-child", "--question", "q", "--choice", "c", "--depends-on", parent_id).returncode, 0)
+        self.assertEqual(case.cli("lock", "--id", "dep-child", "--force-lock", "--override-reason", "fixture").returncode, 0)
+        self.assertEqual(case.cli("implement", "--id", "dep-child", "--ref", "fixture:impl").returncode, 0)
+        self.assertEqual(case.cli("verify", "--id", "dep-child", "--ref", "fixture:verify").returncode, 0)
+        self.assertEqual(case.cli("implement", "--id", parent_id, "--ref", "fixture:impl").returncode, 0)
+        self.assertEqual(case.cli("verify", "--id", parent_id, "--ref", "fixture:verify").returncode, 0)
+        before_reopen_events = (state / "events.jsonl").read_bytes()
+        self.assertEqual(case.cli("reopen", "--id", parent_id, "--reason", "recheck").returncode, 0)
+        reopen_lines = (state / "events.jsonl").read_bytes()[len(before_reopen_events):].splitlines()
+        reopen_event = json.loads(reopen_lines[0])
+        self.assertEqual(reopen_event["data"]["affected"], ["dep-child"])
+        forged_reopen = copy.deepcopy(reopen_event)
+        forged_reopen["data"]["affected"] = []
+        (state / "events.jsonl").write_bytes(before_reopen_events + (json.dumps(forged_reopen, sort_keys=True) + "\n").encode())
+        self.assertNotEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 0)
+
+        # 5. Intermediate archive ledger with mismatched track_id cannot forge ancestry.
+        joined_closed = copy.deepcopy(focus_ledger)
+        joined_closed["status"] = "closed"
+        joined_closed["decisions"] = [{**d, "status": "deferred", "deferred_reason": "done"} for d in joined_closed["decisions"]]
+        joined_closed["closeout"] = {"confirmed_by": "user", "closed_at": NOW, "reason": "r", "summary": "s", "proof_refs": [], "reviews": [], "verified_decisions": [], "superseded_decisions": [], "deferred_decisions": [d["id"] for d in joined_closed["decisions"]]}
+        mid_wrong_id = ledger("other-id", [], status="closed", predecessor=plan["joined_track_id"])
+        successor = ledger("succ-2", [], status="active", predecessor="mid")
+        fake_current = {
+            "ledger.json": reconcile.encoded(successor),
+            "events.jsonl": events(1, 1),
+            f"archive/{plan['joined_track_id']}/ledger.json": reconcile.encoded(joined_closed),
+            f"archive/{plan['joined_track_id']}/events.jsonl": focus_events,
+            "archive/mid/ledger.json": reconcile.encoded(mid_wrong_id),
+            "archive/mid/events.jsonl": events(2, 1),
+        }
+        self.assertEqual(reconcile.recorded_pair(fake_current, plan, api=api), (None, None))
+
+    def test_v1_plan_cannot_publish_via_other_plans_transient_journal(self):
+        from unittest.mock import patch
+        _, reconcile = retention_modules()
+        import grilltrack_ledger as api
+
+        case = self.case
+        args_v1 = SimpleNamespace(
+            base_ref=case.base,
+            current_ref=case.current,
+            incoming_ref=case.incoming,
+            title="Composed fixture",
+            adjudication_file=None,
+            apply=None,
+        )
+        store = api.Store(str(case.project))
+        plan_v1, sources, decisions, prior = reconcile.build_plan(store, args_v1, api, schema=reconcile.V1)
+        state = case.project / ".grilltrack"
+        root = state / "lineage" / plan_v1["plan_id"]
+        for name, data in reconcile.expected_retention(plan_v1, sources, decisions, prior, api).items():
+            if name != "applied.json":
+                p = root / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+
+        journal = state / "work/reconcile-transaction.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_bytes(reconcile.encoded({"plan_id": "f" * 64}))
+
+        real_lock = reconcile.exclusive_commit_lock
+        from contextlib import contextmanager
+
+        @contextmanager
+        def clear_foreign_journal_on_lock(state_dir):
+            if journal.exists():
+                journal.unlink()
+            with real_lock(state_dir):
+                yield
+
+        args_v1.apply = plan_v1["plan_id"]
+        with patch.object(reconcile, "exclusive_commit_lock", clear_foreign_journal_on_lock):
+            with self.assertRaises(api.LedgerError) as ctx:
+                reconcile.reconcile_command(store, args_v1, api)
+        self.assertIn("approved plan digest", str(ctx.exception))
+
     def legacy_applied(self, case):
         _, reconcile = retention_modules()
         import grilltrack_ledger as api
