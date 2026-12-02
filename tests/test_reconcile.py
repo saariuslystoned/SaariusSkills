@@ -2095,6 +2095,85 @@ class CommitSerializationTests(unittest.TestCase):
                 reconcile.reconcile_command(store, args_v1, api)
         self.assertIn("approved plan digest", str(ctx.exception))
 
+    def test_replay_accepts_pause_resume_and_lock_options_and_rejects_proof_or_review_tamper(self):
+        _, reconcile = retention_modules()
+        import grilltrack_ledger as api
+
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        first_id = plan["decision_ids"][0]
+        second_id = plan["decision_ids"][1]
+
+        # Pause + resume cycle must replay cleanly.
+        self.assertEqual(case.cli("pause", "--reason", "wait", "--next-safe-action", "resume").returncode, 0)
+        self.assertEqual(case.cli("resume").returncode, 0)
+        resumed_replay = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(resumed_replay.returncode, 0, resumed_replay.stderr)
+        self.assertTrue(json.loads(resumed_replay.stdout)["already_applied"])
+
+        # Reopen -> lock with --revisit-when, and reopen -> lock --scope deferral --rationale must replay cleanly.
+        self.assertEqual(case.cli("reopen", "--id", first_id, "--reason", "adjust").returncode, 0)
+        self.assertEqual(case.cli("lock", "--id", first_id, "--revisit-when", "next quarter", "--force-lock", "--override-reason", "fixture").returncode, 0)
+        self.assertEqual(case.cli("reopen", "--id", second_id, "--reason", "defer").returncode, 0)
+        self.assertEqual(case.cli("lock", "--id", second_id, "--scope", "deferral", "--revisit-when", "later", "--rationale", "rescheduled").returncode, 0)
+        lock_replay = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(lock_replay.returncode, 0, lock_replay.stderr)
+        self.assertTrue(json.loads(lock_replay.stdout)["already_applied"])
+
+        # Mutating inherited implementation_ref or reconciliation_sources after focus_started is refused.
+        self.assertEqual(case.cli("focus", "--domain", "check", "--cadence", "sequential").returncode, 0)
+        good_ledger = json.loads((state / "ledger.json").read_text())
+        for field, value in (("implementation_ref", "fixture:tampered"), ("reconciliation_sources", [])):
+            tampered = copy.deepcopy(good_ledger)
+            tampered["decisions"][2][field] = value
+            (state / "ledger.json").write_bytes(reconcile.encoded(tampered))
+            self.assertNotEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 0)
+        (state / "ledger.json").write_bytes(reconcile.encoded(good_ledger))
+
+        # Closeout omitting a recorded review from closeout.reviews is refused.
+        self.assertEqual(case.cli("confirm", "--summary", "ready").returncode, 0)
+        self.assertEqual(case.cli("implement", "--id", first_id, "--ref", "fixture:impl").returncode, 0)
+        self.assertEqual(case.cli("verify", "--id", first_id, "--ref", "fixture:verify").returncode, 0)
+        self.assertEqual(case.cli("review", "--id", first_id, "--ref", "fixture:rev", "--source-identity", "git:" + "1" * 40, "--result", "clean").returncode, 0)
+        for did in plan["decision_ids"]:
+            if did not in {first_id, second_id}:
+                self.assertEqual(case.cli("defer", "--id", did, "--reason", "done").returncode, 0)
+        before_close_events = (state / "events.jsonl").read_bytes()
+        self.assertEqual(case.cli("close", "--confirmed-by", "user", "--reason", "done", "--summary", "done").returncode, 0)
+        closed_ok = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(closed_ok.returncode, 0, closed_ok.stderr)
+        self.assertTrue(json.loads(closed_ok.stdout)["already_applied"])
+
+        closed_ledger = json.loads((state / "ledger.json").read_text())
+        close_event = json.loads((state / "events.jsonl").read_bytes()[len(before_close_events):].splitlines()[0])
+        self.assertTrue(closed_ledger["closeout"]["reviews"])
+        closed_ledger["closeout"]["reviews"] = []
+        close_event["data"]["reviews"] = []
+        (state / "ledger.json").write_bytes(reconcile.encoded(closed_ledger))
+        (state / "events.jsonl").write_bytes(before_close_events + (json.dumps(close_event, sort_keys=True) + "\n").encode())
+        self.assertNotEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 0)
+
+        # Successor ledger naming joined_track_id whose track_initialized event contradicts predecessor is refused.
+        bad_succ = ledger("succ-contradict", [], status="active", predecessor=plan["joined_track_id"])
+        bad_init = (json.dumps({
+            "action": "track_initialized",
+            "at": NOW,
+            "data": {"track_id": "succ-contradict", "predecessor_track_id": "other-track", "archive_ref": ".grilltrack/archive/other-track"},
+            "event_id": "bad-init-1",
+        }, sort_keys=True) + "\n").encode()
+        self.assertEqual(
+            reconcile.recorded_pair({
+                "ledger.json": reconcile.encoded(bad_succ),
+                "events.jsonl": bad_init,
+                f"archive/{plan['joined_track_id']}/ledger.json": reconcile.encoded(closed_ledger),
+                f"archive/{plan['joined_track_id']}/events.jsonl": before_close_events,
+            }, plan, api=api),
+            (None, None),
+        )
+
     def legacy_applied(self, case):
         _, reconcile = retention_modules()
         import grilltrack_ledger as api

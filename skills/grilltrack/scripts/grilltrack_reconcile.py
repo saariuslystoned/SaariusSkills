@@ -409,9 +409,18 @@ def validate_join_descendant(ledger, events, plan, projection, api=None):
     # track-level state and real post-reconcile transitions remain strictly bound.
     ledger_by_id = {item["id"]: item for item in ledger.get("decisions", [])}
     state = initial_ledger_state(expected_ledger, ledger_by_id=ledger_by_id)
+    seen_fixture = False
     for event in parsed_events:
         if event["action"] == "fixture_transition":
+            seen_fixture = True
             continue
+        if seen_fixture or event["action"] in {
+            "decision_reopened",
+            "decision_superseded",
+            "track_closed",
+            "ledger_compacted",
+        }:
+            raise ValueError("descendant does not match its immutable lineage")
         if not apply_suffix_event_to_state(event, state, api=api):
             raise ValueError("descendant does not match its immutable lineage")
     if not verify_ledger_matches_state(ledger, expected_ledger, plan, state, fixture_decision_budget=fixture_count):
@@ -914,6 +923,28 @@ def assert_retained(retained):
             raise ValueError("retained reconciliation source missing or changed")
 
 
+def event_stream_initializes_predecessor(events_bytes, track_id, pred_id):
+    if not isinstance(events_bytes, (bytes, bytearray)) or not events_bytes or not events_bytes.endswith(b"\n"):
+        return False
+    first_line = bytes(events_bytes).split(b"\n", 1)[0]
+    if not first_line or b"\r" in first_line:
+        return False
+    try:
+        event = json.loads(first_line.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    if not isinstance(event, dict) or event.get("action") != "track_initialized":
+        return False
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return False
+    return (
+        data.get("track_id") == track_id
+        and data.get("predecessor_track_id") == pred_id
+        and data.get("archive_ref") == f".grilltrack/archive/{pred_id}"
+    )
+
+
 def recorded_pair(current, plan, api=None):
     """Ledger and events that must form one snapshot for this plan."""
     try:
@@ -931,6 +962,7 @@ def recorded_pair(current, plan, api=None):
     except Exception:
         return None, None
     cursor = canonical
+    cursor_events = current.get("events.jsonl")
     visited = {canonical["track_id"]}
     descends = False
     while cursor.get("predecessor_track_id"):
@@ -938,7 +970,10 @@ def recorded_pair(current, plan, api=None):
         if pred_id in visited:
             return None, None
         visited.add(pred_id)
+        if not event_stream_initializes_predecessor(cursor_events, cursor["track_id"], pred_id):
+            return None, None
         pred_bytes = current.get(f"archive/{pred_id}/ledger.json")
+        pred_events = current.get(f"archive/{pred_id}/events.jsonl")
         if not isinstance(pred_bytes, (bytes, bytearray)):
             return None, None
         try:
@@ -955,6 +990,7 @@ def recorded_pair(current, plan, api=None):
             descends = True
             break
         cursor = pred
+        cursor_events = pred_events
     if not descends:
         return None, None
     folder = f"archive/{plan['joined_track_id']}/"
@@ -1058,21 +1094,32 @@ def initial_ledger_state(expected_ledger_obj, ledger_by_id=None):
                 "status": item["status"],
                 "repair_required": bool(item.get("repair_required", False)),
                 "superseded_by": item.get("superseded_by"),
+                "implementation_ref": item.get("implementation_ref"),
+                "verification_ref": item.get("verification_ref"),
+                "deferred_reason": item.get("deferred_reason"),
                 "review_ref": item.get("review_ref"),
                 "review_source_identity": item.get("review_source_identity"),
                 "review_result": item.get("review_result"),
                 "review_classifications": list(item.get("review_classifications", [])),
+                "review_history": copy.deepcopy(item.get("review_history", [])),
+                "history": copy.deepcopy(item.get("history", [])),
+                "reconciliation_sources": copy.deepcopy(item.get("reconciliation_sources")),
                 "proposed_only": False,
                 "lock_mutable": False,
+                "impl_mutable": False,
+                "verify_mutable": False,
+                "defer_mutable": False,
             }
             for item in expected_ledger_obj["decisions"]
         },
         "ledger_by_id": ledger_by_id or {},
         "compacted_ids": set(expected_ledger_obj.get("compacted_decision_ids") or []),
+        "compacted_occurred": False,
         "compaction_archive_ref": expected_ledger_obj.get("compaction_archive_ref"),
         "recommendation": copy.deepcopy(expected_ledger_obj.get("recommendation")),
         "pause_record": copy.deepcopy(expected_ledger_obj.get("pause")),
         "last_pause_record": copy.deepcopy(expected_ledger_obj.get("last_pause")),
+        "last_pause_from_event": False,
         "closeout": copy.deepcopy(expected_ledger_obj.get("closeout")),
     }
 
@@ -1113,7 +1160,7 @@ def apply_suffix_event_to_state(event, state, api=None):
         cadence = data["cadence"]
         if not isinstance(domain, str) or not domain.strip() or cadence not in {"sequential", "frontier-batch"}:
             return False
-        state["focus"] = {"domain": domain.strip(), "cadence": cadence, "confirmed": False}
+        state["focus"] = {"domain": domain.strip(), "cadence": cadence, "confirmed": False, "status": "grilling"}
     elif action == "shared_understanding_confirmed":
         if status != "active" or focus is None or set(data) != {"summary"}:
             return False
@@ -1121,6 +1168,7 @@ def apply_suffix_event_to_state(event, state, api=None):
         if not isinstance(summary, str) or not summary.strip():
             return False
         focus["confirmed"] = True
+        focus["status"] = "confirmed"
         focus["summary"] = summary.strip()
     elif action == "decision_proposed":
         if status != "active" or focus is None or set(data) != {"decision_id", "scope", "revisit_when"}:
@@ -1148,8 +1196,12 @@ def apply_suffix_event_to_state(event, state, api=None):
             "review_source_identity": None,
             "review_result": None,
             "review_classifications": [],
+            "review_history": [],
             "proposed_only": True,
             "lock_mutable": False,
+            "impl_mutable": False,
+            "verify_mutable": False,
+            "defer_mutable": False,
         }
     elif action == "decision_deferred":
         did = data.get("decision_id")
@@ -1158,11 +1210,16 @@ def apply_suffix_event_to_state(event, state, api=None):
         if not set(data).issubset({"decision_id", "scope", "revisit_when"}) or decisions[did]["status"] == "superseded":
             return False
         if "scope" in data:
-            if data["scope"] != "deferral" or not isinstance(data.get("revisit_when"), str) or not data["revisit_when"].strip():
+            if (decisions[did]["status"] not in {"proposed", "reopened"}
+                    or data["scope"] != "deferral"
+                    or not isinstance(data.get("revisit_when"), str)
+                    or not data["revisit_when"].strip()):
                 return False
             decisions[did]["scope"] = "deferral"
             decisions[did]["revisit_when"] = data["revisit_when"]
+            decisions[did]["lock_mutable"] = True
         decisions[did]["status"] = "deferred"
+        decisions[did]["defer_mutable"] = True
     elif action == "decision_locked":
         did = data.get("decision_id")
         if status != "active" or not isinstance(did, str) or did not in decisions or did in compacted_ids:
@@ -1190,6 +1247,7 @@ def apply_suffix_event_to_state(event, state, api=None):
         if not isinstance(data["archive_ref"], str) or not data["archive_ref"].strip():
             return False
         compacted_ids.update(archived)
+        state["compacted_occurred"] = True
         state["compaction_archive_ref"] = data["archive_ref"]
     elif action == "decision_implemented":
         if status != "active" or focus is None or not focus.get("confirmed") or set(data) != {"decision_id"}:
@@ -1201,6 +1259,7 @@ def apply_suffix_event_to_state(event, state, api=None):
             return False
         decisions[did]["status"] = "implemented"
         decisions[did]["repair_required"] = False
+        decisions[did]["impl_mutable"] = True
         decisions[did]["review_ref"] = None
         decisions[did]["review_source_identity"] = None
         decisions[did]["review_result"] = None
@@ -1212,6 +1271,7 @@ def apply_suffix_event_to_state(event, state, api=None):
         if decisions[did]["repair_required"] or decisions[did]["status"] not in {"implemented", "needs_reverification"}:
             return False
         decisions[did]["status"] = "verified"
+        decisions[did]["verify_mutable"] = True
     elif action == "decision_reviewed":
         did = data.get("decision_id")
         if status != "active" or not isinstance(did, str) or did not in decisions or did in compacted_ids:
@@ -1224,10 +1284,20 @@ def apply_suffix_event_to_state(event, state, api=None):
         classifications = data.get("classifications")
         if result not in {"clean", "findings"} or not isinstance(classifications, list):
             return False
-        if not isinstance(data.get("ref"), str) or not data["ref"].strip() or not isinstance(data.get("source_identity"), str):
+        if (not isinstance(data.get("ref"), str) or not data["ref"].strip()
+                or not isinstance(data.get("source_identity"), str)
+                or not isinstance(data.get("reviewed_at"), str) or not data["reviewed_at"].strip()):
             return False
-        decisions[did]["review_ref"] = data["ref"].strip()
-        decisions[did]["review_source_identity"] = data["source_identity"].strip()
+        review_record = {
+            "reviewed_at": data["reviewed_at"],
+            "source_identity": data["source_identity"],
+            "ref": data["ref"],
+            "result": result,
+            "classifications": list(classifications),
+        }
+        decisions[did]["review_history"].append(review_record)
+        decisions[did]["review_ref"] = data["ref"]
+        decisions[did]["review_source_identity"] = data["source_identity"]
         decisions[did]["review_result"] = result
         decisions[did]["review_classifications"] = list(classifications)
         if "required_fix" in classifications:
@@ -1250,6 +1320,7 @@ def apply_suffix_event_to_state(event, state, api=None):
             return False
         if status == "paused":
             state["last_pause_record"] = copy.deepcopy(state["pause_record"])
+            state["last_pause_from_event"] = True
             state["pause_record"] = None
         decisions[did]["status"] = "reopened"
         for aff_id in affected:
@@ -1260,7 +1331,7 @@ def apply_suffix_event_to_state(event, state, api=None):
             decisions[aff_id]["review_result"] = None
             decisions[aff_id]["review_classifications"] = []
         state["status"] = "active"
-        state["focus"] = {"domain": decisions[did]["domain"], "cadence": "sequential", "confirmed": False}
+        state["focus"] = {"domain": decisions[did]["domain"], "cadence": "sequential", "confirmed": False, "status": "grilling"}
     elif action == "decision_superseded":
         if status != "active" or set(data) != {"decision_id", "replacement_id", "affected"}:
             return False
@@ -1289,6 +1360,8 @@ def apply_suffix_event_to_state(event, state, api=None):
     elif action == "next_grill_recommended":
         if status != "active" or set(data) != {"recommended", "alternatives", "reason", "recorded_at"}:
             return False
+        if focus is not None:
+            focus["status"] = "inspected"
         state["recommendation"] = copy.deepcopy(data)
     elif action == "track_paused":
         if status != "active" or set(data) != {"reason", "next_safe_action", "artifact_refs", "paused_at"}:
@@ -1300,6 +1373,7 @@ def apply_suffix_event_to_state(event, state, api=None):
             return False
         state["status"] = "active"
         state["last_pause_record"] = copy.deepcopy(state["pause_record"])
+        state["last_pause_from_event"] = True
         state["pause_record"] = None
     elif action == "track_closed":
         expected_keys = {
@@ -1313,6 +1387,7 @@ def apply_suffix_event_to_state(event, state, api=None):
                 or not isinstance(data.get("summary"), str) or not data["summary"].strip()
                 or not isinstance(data.get("closed_at"), str) or not data["closed_at"].strip()
                 or not isinstance(data.get("proof_refs"), list)
+                or not all(isinstance(item, str) and item.strip() for item in data["proof_refs"])
                 or not isinstance(data.get("reviews"), list)):
             return False
         try:
@@ -1323,10 +1398,24 @@ def apply_suffix_event_to_state(event, state, api=None):
         expected_verified = sorted(did for did in active_ids if decisions[did]["status"] == "verified")
         expected_superseded = sorted(did for did in active_ids if decisions[did]["status"] == "superseded")
         expected_deferred = sorted(did for did in active_ids if decisions[did]["status"] == "deferred")
+        expected_reviews = [
+            {
+                "decision_id": did,
+                "ref": decisions[did]["review_ref"],
+                "source_identity": decisions[did]["review_source_identity"],
+                "result": decisions[did]["review_result"],
+                "classifications": list(decisions[did]["review_classifications"]),
+            }
+            for did in active_ids
+            if decisions[did]["review_ref"] is not None
+        ]
         if (sorted(data["verified_decisions"]) != expected_verified
                 or sorted(data["superseded_decisions"]) != expected_superseded
-                or sorted(data["deferred_decisions"]) != expected_deferred):
+                or sorted(data["deferred_decisions"]) != expected_deferred
+                or data["reviews"] != expected_reviews):
             return False
+        if focus is not None:
+            focus["status"] = "closed"
         state["status"] = "closed"
         state["closeout"] = copy.deepcopy(data)
     return True
@@ -1367,6 +1456,8 @@ def verify_ledger_matches_state(ledger, expected_ledger_obj, plan, state, *, fix
                 or focus.get("cadence") != expected_focus.get("cadence")
                 or focus.get("confirmed") is not expected_focus.get("confirmed")):
             return False
+        if "status" in expected_focus and focus.get("status") != expected_focus["status"]:
+            return False
         if "summary" in expected_focus and focus.get("summary") != expected_focus["summary"]:
             return False
     by_id = {item["id"]: item for item in ledger["decisions"]}
@@ -1387,22 +1478,34 @@ def verify_ledger_matches_state(ledger, expected_ledger_obj, plan, state, *, fix
         expected_info = state["decisions"][did]
         if (actual.get("domain") != expected_info["domain"]
                 or actual.get("scope", "durable") != expected_info["scope"]
-                or actual.get("revisit_when") != expected_info["revisit_when"]
                 or actual.get("status") != expected_info["status"]
                 or bool(actual.get("repair_required", False)) is not expected_info["repair_required"]
                 or actual.get("superseded_by") != expected_info["superseded_by"]
                 or actual.get("review_ref") != expected_info["review_ref"]
                 or actual.get("review_source_identity") != expected_info["review_source_identity"]
                 or actual.get("review_result") != expected_info["review_result"]
-                or list(actual.get("review_classifications", [])) != expected_info["review_classifications"]):
+                or list(actual.get("review_classifications", [])) != expected_info["review_classifications"]
+                or list(actual.get("review_history", [])) != expected_info["review_history"]):
             return False
         if not expected_info["proposed_only"]:
             if (actual.get("question") != expected_info["question"]
-                    or list(actual.get("dependencies", [])) != expected_info["dependencies"]):
+                    or list(actual.get("dependencies", [])) != expected_info["dependencies"]
+                    or actual.get("reconciliation_sources") != expected_info["reconciliation_sources"]):
                 return False
             if not expected_info["lock_mutable"]:
                 if (actual.get("choice") != expected_info["choice"]
-                        or actual.get("rationale", "") != expected_info["rationale"]):
+                        or actual.get("rationale", "") != expected_info["rationale"]
+                        or actual.get("revisit_when") != expected_info["revisit_when"]):
+                    return False
+            if not expected_info["impl_mutable"] and actual.get("implementation_ref") != expected_info["implementation_ref"]:
+                return False
+            if not expected_info["verify_mutable"] and actual.get("verification_ref") != expected_info["verification_ref"]:
+                return False
+            if not expected_info["defer_mutable"] and actual.get("deferred_reason") != expected_info["deferred_reason"]:
+                return False
+            if not state["compacted_occurred"]:
+                inherited_history = expected_info["history"]
+                if list(actual.get("history", []))[:len(inherited_history)] != inherited_history:
                     return False
     if state["compaction_archive_ref"] is not None and ledger.get("compaction_archive_ref") != state["compaction_archive_ref"]:
         return False
@@ -1410,7 +1513,25 @@ def verify_ledger_matches_state(ledger, expected_ledger_obj, plan, state, *, fix
         return False
     if ledger.get("pause") != state["pause_record"]:
         return False
-    if ledger.get("last_pause") != state["last_pause_record"]:
+    actual_last_pause = ledger.get("last_pause")
+    if state["last_pause_from_event"]:
+        if state["last_pause_record"] is None:
+            if actual_last_pause is not None:
+                return False
+        else:
+            if not isinstance(actual_last_pause, dict) or "resumed_at" not in actual_last_pause:
+                return False
+            resumed_at = actual_last_pause.get("resumed_at")
+            if not isinstance(resumed_at, str) or not resumed_at.strip():
+                return False
+            try:
+                dt.datetime.fromisoformat(resumed_at)
+            except ValueError:
+                return False
+            stripped_last_pause = {k: v for k, v in actual_last_pause.items() if k != "resumed_at"}
+            if stripped_last_pause != state["last_pause_record"]:
+                return False
+    elif actual_last_pause != state["last_pause_record"]:
         return False
     if ledger.get("closeout") != state["closeout"]:
         return False
@@ -1593,8 +1714,10 @@ def reconcile_command(store, args, api):
         with exclusive_commit_lock(state):
             ordinary_path(journal)
             ordinary_path(applied)
-            if journal.is_file() and json.loads(journal.read_bytes()).get("plan_id") != plan["plan_id"]:
-                raise ValueError("another reconciliation is interrupted")
+            if journal.is_file():
+                journal_obj = json.loads(journal.read_bytes(), object_pairs_hook=reject_duplicate_keys)
+                if not isinstance(journal_obj, dict) or journal_obj.get("plan_id") != plan["plan_id"]:
+                    raise ValueError("another reconciliation is interrupted")
             if schema == V1:
                 old_receipt = state / "lineage" / plan["plan_id"] / "applied.json"
                 if not (old_receipt.is_file() or journal.is_file()):
