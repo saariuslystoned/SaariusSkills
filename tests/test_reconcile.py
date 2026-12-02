@@ -1528,6 +1528,136 @@ class CommitSerializationTests(unittest.TestCase):
         self.assertEqual((case.project / ".grilltrack/ledger.json").read_bytes(), progressed_ledger)
         self.assertEqual(events.read_bytes(), foreign)
 
+    def test_rollback_refuses_mixed_foreign_state_without_mutating_ledger(self):
+        case = self.case
+        plan = case.plan()
+        crash = case.reconcile("--apply", plan["plan_id"], failpoint="reconcile_crash_after_ledger")
+        self.assertEqual(crash.returncode, 86)
+        state = case.project / ".grilltrack"
+        journal = state / "work/reconcile-transaction.json"
+        self.assertTrue(journal.is_file())
+        new_ledger = (state / "ledger.json").read_bytes()
+        self.assertNotEqual(new_ledger, self.git_file("ledger.json"))
+        foreign_events = b'{"action":"foreign","at":"2026-09-01T00:00:00+00:00","data":{},"event_id":"foreign-1"}\n'
+        (state / "events.jsonl").write_bytes(foreign_events)
+        before_journal = journal.read_bytes()
+        refused = case.reconcile("--apply", plan["plan_id"])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("refusing rollback over foreign state", refused.stderr)
+        self.assertEqual((state / "ledger.json").read_bytes(), new_ledger)
+        self.assertEqual((state / "events.jsonl").read_bytes(), foreign_events)
+        self.assertTrue(journal.is_file())
+        self.assertEqual(journal.read_bytes(), before_journal)
+
+    def test_replay_refuses_changed_ledger_with_unchanged_events(self):
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        initial_events = (state / "events.jsonl").read_bytes()
+        focus = case.cli("focus", "--domain", "integration", "--cadence", "sequential")
+        self.assertEqual(focus.returncode, 0, focus.stderr)
+        progressed_ledger = (state / "ledger.json").read_bytes()
+        (state / "events.jsonl").write_bytes(initial_events)
+        refused = case.reconcile("--apply", plan["plan_id"])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("applied ledger and events do not match the receipt snapshot", refused.stderr)
+        self.assertEqual((state / "ledger.json").read_bytes(), progressed_ledger)
+        self.assertEqual((state / "events.jsonl").read_bytes(), initial_events)
+
+        _, reconcile = retention_modules()
+        journal = state / "work/reconcile-transaction.json"
+        journal_bytes = reconcile.encoded({"plan_id": plan["plan_id"]})
+        journal.write_bytes(journal_bytes)
+        refused_recovery = case.reconcile("--apply", plan["plan_id"])
+        self.assertNotEqual(refused_recovery.returncode, 0)
+        self.assertIn("receipted reconciliation does not match the target; refusing rollback", refused_recovery.stderr)
+        self.assertEqual((state / "ledger.json").read_bytes(), progressed_ledger)
+        self.assertEqual((state / "events.jsonl").read_bytes(), initial_events)
+        self.assertEqual(journal.read_bytes(), journal_bytes)
+
+    def test_replay_refuses_corrupt_or_non_json_event_suffix(self):
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        initial_events = (state / "events.jsonl").read_bytes()
+        focus = case.cli("focus", "--domain", "integration", "--cadence", "sequential")
+        self.assertEqual(focus.returncode, 0, focus.stderr)
+        progressed_ledger = (state / "ledger.json").read_bytes()
+        progressed_events = (state / "events.jsonl").read_bytes()
+
+        replay_ok = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(replay_ok.returncode, 0, replay_ok.stderr)
+        self.assertTrue(json.loads(replay_ok.stdout)["already_applied"])
+
+        bad_suffixes = [
+            b"not-json\n",
+            b'{"action":"focus_started"\n',
+            b'{"action":"focus_started","at":"2026-09-01T00:00:00+00:00","data":{},"event_id":"truncated"',
+            b'["not","a","dict"]\n',
+            b'{"action":"focus_started","at":"2026-09-01T00:00:00+00:00","data":{}}\n',
+            b'\xff\xfe\n',
+            b'\n',
+        ]
+        for suffix in bad_suffixes:
+            corrupted = initial_events + suffix
+            (state / "events.jsonl").write_bytes(corrupted)
+            refused = case.reconcile("--apply", plan["plan_id"])
+            self.assertNotEqual(refused.returncode, 0, f"expected refusal for suffix {suffix!r}")
+            self.assertIn("applied ledger and events do not match the receipt snapshot", refused.stderr)
+            self.assertEqual((state / "ledger.json").read_bytes(), progressed_ledger)
+            self.assertEqual((state / "events.jsonl").read_bytes(), corrupted)
+
+        (state / "events.jsonl").write_bytes(progressed_events)
+        restored_ok = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(restored_ok.returncode, 0, restored_ok.stderr)
+        self.assertTrue(json.loads(restored_ok.stdout)["already_applied"])
+
+    def test_replay_refuses_foreign_track_or_conflicting_reconcile_suffix(self):
+        case = self.case
+        plan = case.plan()
+        other = self.approved("Other plan for suffix check")
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        focus = case.cli("focus", "--domain", "integration", "--cadence", "sequential")
+        self.assertEqual(focus.returncode, 0, focus.stderr)
+        progressed_ledger = (state / "ledger.json").read_bytes()
+        progressed_events = (state / "events.jsonl").read_bytes()
+
+        valid_replay = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(valid_replay.returncode, 0, valid_replay.stderr)
+        self.assertTrue(json.loads(valid_replay.stdout)["already_applied"])
+
+        foreign_track_event = (json.dumps({
+            "action": "focus_started",
+            "at": NOW,
+            "data": {"cadence": "sequential", "domain": "other", "track_id": other["joined_track_id"]},
+            "event_id": "foreign-track-suffix-1",
+        }, sort_keys=True) + "\n").encode()
+        conflicting_reconcile_event = (json.dumps({
+            "action": "track_reconciled",
+            "at": NOW,
+            "data": {
+                "plan_id": other["plan_id"],
+                "snapshot_ref": other["snapshot_ref"],
+                "track_id": plan["joined_track_id"],
+            },
+            "event_id": "conflicting-reconcile-suffix-1",
+        }, sort_keys=True) + "\n").encode()
+
+        for suffix in (foreign_track_event, conflicting_reconcile_event):
+            mutated_events = progressed_events + suffix
+            (state / "events.jsonl").write_bytes(mutated_events)
+            refused = case.reconcile("--apply", plan["plan_id"])
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("applied ledger and events do not match the receipt snapshot", refused.stderr)
+            self.assertEqual((state / "ledger.json").read_bytes(), progressed_ledger)
+            self.assertEqual((state / "events.jsonl").read_bytes(), mutated_events)
+
     def legacy_applied(self, case):
         _, reconcile = retention_modules()
         import grilltrack_ledger as api

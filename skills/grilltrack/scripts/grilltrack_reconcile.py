@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import fcntl
 import hashlib
 import json
@@ -880,34 +881,113 @@ def recorded_pair(current, plan):
     return current.get(folder + "ledger.json"), current.get(folder + "events.jsonl")
 
 
+def valid_suffix_event(raw_line, plan, seen_event_ids):
+    """Validate one appended event line against the ledger event structure."""
+    if not raw_line or b"\r" in raw_line:
+        return False
+    try:
+        event = json.loads(
+            raw_line.decode("utf-8"),
+            object_pairs_hook=reject_duplicate_keys,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    if not isinstance(event, dict) or set(event) != {"event_id", "at", "action", "data"}:
+        return False
+    for key in ("event_id", "at", "action"):
+        value = event.get(key)
+        if not isinstance(value, str) or not value.strip() or value != value.strip():
+            return False
+    try:
+        dt.datetime.fromisoformat(event["at"])
+    except ValueError:
+        return False
+    event_id = event["event_id"]
+    if event_id in seen_event_ids:
+        return False
+    seen_event_ids.add(event_id)
+    if event["action"] in {"track_reconciled", "track_initialized"}:
+        return False
+    data = event["data"]
+    if not isinstance(data, dict):
+        return False
+    if "track_id" in data and data["track_id"] != plan["joined_track_id"]:
+        return False
+    if "plan_id" in data and data["plan_id"] != plan["plan_id"]:
+        return False
+    if "snapshot_ref" in data and data["snapshot_ref"] != plan["snapshot_ref"]:
+        return False
+    if "predecessor_track_id" in data:
+        return False
+    return True
+
+
 def pair_matches_receipt(ledger_bytes, events_bytes, plan, expected):
     """Both sides of the committed pair must match the receipt projection.
 
     Later progress may extend that pair. A ledger from this plan paired with
-    another plan's events does not.
+    another plan's events, an unchanged event stream paired with a mutated
+    ledger, or a corrupt/foreign event suffix does not.
     """
     if not isinstance(ledger_bytes, (bytes, bytearray)) or not isinstance(events_bytes, (bytes, bytearray)):
         return False
+    ledger_bytes = bytes(ledger_bytes)
+    events_bytes = bytes(events_bytes)
     expected_ledger = expected["ledger.json"]
     expected_events = expected["events.jsonl"]
-    ledger_hash = digest(ledger_bytes)
-    events_hash = digest(events_bytes)
-    if ledger_hash == digest(expected_ledger) and events_hash == digest(expected_events):
+    if (
+        digest(ledger_bytes) == digest(expected_ledger)
+        and digest(events_bytes) == digest(expected_events)
+        and ledger_bytes == expected_ledger
+        and events_bytes == expected_events
+    ):
         return True
-    if len(events_bytes) < len(expected_events):
+    if not expected_events or not expected_events.endswith(b"\n"):
         return False
-    if digest(events_bytes[:len(expected_events)]) != digest(expected_events):
+    if len(events_bytes) <= len(expected_events):
         return False
+    if digest(events_bytes[:len(expected_events)]) != digest(expected_events) or not events_bytes.startswith(expected_events):
+        return False
+    if not events_bytes.endswith(b"\n"):
+        return False
+    seen_event_ids = set()
+    for raw_line in expected_events[:-1].split(b"\n"):
+        if not raw_line:
+            return False
+        try:
+            expected_event = json.loads(
+                raw_line.decode("utf-8"),
+                object_pairs_hook=reject_duplicate_keys,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return False
+        if not isinstance(expected_event, dict) or not isinstance(expected_event.get("event_id"), str):
+            return False
+        seen_event_ids.add(expected_event["event_id"])
+    suffix = events_bytes[len(expected_events):]
+    for raw_line in suffix[:-1].split(b"\n"):
+        if not valid_suffix_event(raw_line, plan, seen_event_ids):
+            return False
     try:
-        ledger = json.loads(ledger_bytes)
-    except (json.JSONDecodeError, UnicodeError):
+        ledger = json.loads(ledger_bytes.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
+        expected_ledger_obj = json.loads(expected_ledger.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    if not isinstance(ledger, dict) or not isinstance(expected_ledger_obj, dict):
         return False
     record = {
         "plan_id": plan["plan_id"],
         "snapshot_ref": plan["snapshot_ref"],
         "refs": plan["refs"],
     }
-    return ledger.get("track_id") == plan["joined_track_id"] and ledger.get("reconciliation") == record
+    return (
+        ledger.get("track_id") == plan["joined_track_id"]
+        and ledger.get("reconciliation") == record
+        and ledger.get("schema_version") == expected_ledger_obj.get("schema_version")
+        and ledger.get("created_at") == expected_ledger_obj.get("created_at")
+        and ledger.get("status") in {"active", "paused", "closed"}
+        and isinstance(ledger.get("decisions"), list)
+    )
 
 
 def assert_completed_replay(current, plan, expected):
@@ -929,16 +1009,23 @@ def matching_receipt(applied, expected_receipt):
 
 
 def rollback(store, journal, old, new):
-    # The caller holds the exclusive commit lock. Check each file immediately
-    # before replacing it so verification and the write stay in one section.
+    # The caller holds the exclusive commit lock. Validate both target files
+    # before writing either so a foreign file never leaves a partial rollback.
+    ordinary_path(journal)
+    if journal.is_symlink() or not journal.is_file():
+        raise ValueError("interrupted journal changed; refusing rollback")
+    targets = []
     for name in ("ledger.json", "events.jsonl"):
         path = store.state_dir / name
+        ordinary_path(path)
         if path.is_symlink() or not path.is_file():
             raise ValueError("interrupted target changed; refusing rollback over foreign state")
         current = path.read_bytes()
         if digest(current) not in {digest(old[name]), digest(new[name])} or current not in (old[name], new[name]):
             raise ValueError("interrupted target changed; refusing rollback over foreign state")
-        atomic(path, old[name])
+        targets.append((path, old[name]))
+    for path, content in targets:
+        atomic(path, content)
     journal.unlink()
 
 
