@@ -2173,6 +2173,211 @@ class CommitSerializationTests(unittest.TestCase):
             }, plan, api=api),
             (None, None),
         )
+        malformed_init = (json.dumps({
+            "action": "track_initialized",
+            "data": {"track_id": "succ-contradict", "predecessor_track_id": plan["joined_track_id"], "archive_ref": f".grilltrack/archive/{plan['joined_track_id']}"},
+        }, sort_keys=True) + "\n").encode()
+        self.assertEqual(
+            reconcile.recorded_pair({
+                "ledger.json": reconcile.encoded({**bad_succ, "predecessor_track_id": plan["joined_track_id"]}),
+                "events.jsonl": malformed_init,
+                f"archive/{plan['joined_track_id']}/ledger.json": reconcile.encoded(closed_ledger),
+                f"archive/{plan['joined_track_id']}/events.jsonl": before_close_events,
+            }, plan, api=api),
+            (None, None),
+        )
+
+    def test_exception_rollback_refuses_archive_drift_and_foreign_journal(self):
+        from unittest.mock import patch
+        _, reconcile = retention_modules()
+        import grilltrack_ledger as api
+
+        for mode in ("archive_drift", "foreign_journal"):
+            with self.subTest(mode=mode):
+                extra = ReconcileTests()
+                extra.setUp()
+                try:
+                    plan = extra.plan()
+                    state = extra.project / ".grilltrack"
+                    journal = state / "work/reconcile-transaction.json"
+                    archive_events = state / "archive/historical-0/events.jsonl"
+                    real_atomic = reconcile.atomic
+                    injected = {"done": False}
+                    foreign_journal = reconcile.encoded({"plan_id": "e" * 64})
+                    drifted_archive = events(999, 1)
+
+                    def tamper_after_ledger(path, data):
+                        real_atomic(path, data)
+                        if path == state / "ledger.json" and not injected["done"]:
+                            injected["done"] = True
+                            if mode == "archive_drift":
+                                archive_events.write_bytes(drifted_archive)
+                            else:
+                                journal.write_bytes(foreign_journal)
+
+                    args = SimpleNamespace(
+                        base_ref=extra.base,
+                        current_ref=extra.current,
+                        incoming_ref=extra.incoming,
+                        title="Composed fixture",
+                        adjudication_file=None,
+                        apply=plan["plan_id"],
+                    )
+                    store = api.Store(str(extra.project))
+                    env_patch = {"GRILLTRACK_TEST_FAILPOINT": "reconcile_after_ledger"} if mode == "foreign_journal" else {}
+                    with patch.object(reconcile, "atomic", tamper_after_ledger), patch.dict(os.environ, env_patch):
+                        with self.assertRaises(api.LedgerError) as ctx:
+                            reconcile.reconcile_command(store, args, api)
+                    self.assertIn("refusing rollback", str(ctx.exception))
+                    new_ledger = (state / "ledger.json").read_bytes()
+                    old_ledger = subprocess.check_output(
+                        ["git", "-C", str(extra.project), "show", f"{extra.current}:.grilltrack/ledger.json"]
+                    )
+                    self.assertNotEqual(new_ledger, old_ledger)
+                    self.assertEqual(json.loads(new_ledger)["track_id"], plan["joined_track_id"])
+                    self.assertTrue(journal.is_file())
+                    if mode == "foreign_journal":
+                        self.assertEqual(journal.read_bytes(), foreign_journal)
+                    else:
+                        self.assertEqual(archive_events.read_bytes(), drifted_archive)
+                finally:
+                    extra.tearDown()
+
+    def test_replay_refuses_inherited_ref_or_spurious_history_mutation(self):
+        _, reconcile = retention_modules()
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        self.assertEqual(case.cli("focus", "--domain", "integration", "--cadence", "sequential").returncode, 0)
+        good_ledger = json.loads((state / "ledger.json").read_text())
+
+        for field, value in (
+            ("context_ref", "forged:context"),
+            ("baseline_ref", "forged:baseline"),
+            ("candidate_refs", ["forged:candidate"]),
+            ("delivery_ref", "forged:delivery"),
+        ):
+            tampered = copy.deepcopy(good_ledger)
+            tampered["decisions"][0][field] = value
+            (state / "ledger.json").write_bytes(reconcile.encoded(tampered))
+            refused = case.reconcile("--apply", plan["plan_id"])
+            self.assertNotEqual(refused.returncode, 0, f"expected refusal for {field}")
+
+        spurious_history = copy.deepcopy(good_ledger)
+        spurious_history["decisions"][0]["history"].append({
+            "at": NOW,
+            "from": "needs_reverification",
+            "to": "needs_reverification",
+            "note": "spurious",
+        })
+        (state / "ledger.json").write_bytes(reconcile.encoded(spurious_history))
+        refused_hist = case.reconcile("--apply", plan["plan_id"])
+        self.assertNotEqual(refused_hist.returncode, 0)
+
+    def test_replay_refuses_invalid_suffix_payload_shapes_without_typeerror(self):
+        _, reconcile = retention_modules()
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        initial_ledger = (state / "ledger.json").read_bytes()
+        initial_events = (state / "events.jsonl").read_bytes()
+
+        # Array-valued cadence must fail cleanly with LedgerError (exit 2), never TypeError.
+        self.assertEqual(case.cli("focus", "--domain", "integration", "--cadence", "sequential").returncode, 0)
+        bad_cadence_event = (json.dumps({
+            "action": "focus_started",
+            "at": NOW,
+            "data": {"cadence": ["sequential"], "domain": "integration"},
+            "event_id": "bad-cadence-1",
+        }, sort_keys=True) + "\n").encode()
+        (state / "events.jsonl").write_bytes(initial_events + bad_cadence_event)
+        bad_cadence = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(bad_cadence.returncode, 2)
+        self.assertNotIn("TypeError", bad_cadence.stderr)
+
+        # Invalid track_resumed activation: {} must be refused.
+        (state / "ledger.json").write_bytes(initial_ledger)
+        (state / "events.jsonl").write_bytes(initial_events)
+        self.assertEqual(case.cli("pause", "--reason", "r", "--next-safe-action", "n").returncode, 0)
+        pause_events = (state / "events.jsonl").read_bytes()
+        self.assertEqual(case.cli("resume").returncode, 0)
+        self.assertEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 0)
+        bad_resume_event = (json.dumps({
+            "action": "track_resumed",
+            "at": NOW,
+            "data": {"activation": {}},
+            "event_id": "bad-resume-1",
+        }, sort_keys=True) + "\n").encode()
+        (state / "events.jsonl").write_bytes(pause_events + bad_resume_event)
+        self.assertEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 2)
+
+        # Invalid decision_locked gate_provider/gate_overlock_risk types must be refused.
+        (state / "ledger.json").write_bytes(initial_ledger)
+        (state / "events.jsonl").write_bytes(initial_events)
+        did = plan["decision_ids"][0]
+        self.assertEqual(case.cli("reopen", "--id", did, "--reason", "lock check").returncode, 0)
+        reopen_events = (state / "events.jsonl").read_bytes()
+        self.assertEqual(case.cli("lock", "--id", did, "--force-lock", "--override-reason", "fixture").returncode, 0)
+        self.assertEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 0)
+        bad_lock_event = (json.dumps({
+            "action": "decision_locked",
+            "at": NOW,
+            "data": {"decision_id": did, "scope": "durable", "gate_provider": None, "gate_overlock_risk": {}},
+            "event_id": "bad-lock-1",
+        }, sort_keys=True) + "\n").encode()
+        (state / "events.jsonl").write_bytes(reopen_events + bad_lock_event)
+        self.assertEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 2)
+
+        # Deferral lock revisit_when mismatch in ledger vs event must be refused.
+        (state / "ledger.json").write_bytes(initial_ledger)
+        (state / "events.jsonl").write_bytes(initial_events)
+        self.assertEqual(case.cli("reopen", "--id", did, "--reason", "deferral check").returncode, 0)
+        self.assertEqual(case.cli("lock", "--id", did, "--scope", "deferral", "--revisit-when", "later", "--rationale", "ok").returncode, 0)
+        self.assertEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 0)
+        defer_ledger = json.loads((state / "ledger.json").read_text())
+        for item in defer_ledger["decisions"]:
+            if item["id"] == did:
+                item["revisit_when"] = "never"
+        (state / "ledger.json").write_bytes(reconcile.encoded(defer_ledger))
+        self.assertEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 2)
+
+        # Invalid track_closed deferred_decisions: "" (non-list) must be refused, while valid close with --proof-ref ' ' replays.
+        extra = ReconcileTests()
+        extra.setUp()
+        try:
+            p2 = extra.plan()
+            self.assertEqual(extra.reconcile("--apply", p2["plan_id"]).returncode, 0)
+            for item_id in p2["decision_ids"]:
+                self.assertEqual(extra.cli("defer", "--id", item_id, "--reason", "done").returncode, 0)
+            s2 = extra.project / ".grilltrack"
+            pre_close = (s2 / "events.jsonl").read_bytes()
+            self.assertEqual(
+                extra.cli("close", "--confirmed-by", "user", "--reason", "done", "--summary", "done", "--proof-ref", " ").returncode,
+                0,
+            )
+            ok_close = extra.reconcile("--apply", p2["plan_id"])
+            self.assertEqual(ok_close.returncode, 0, ok_close.stderr)
+            self.assertTrue(json.loads(ok_close.stdout)["already_applied"])
+
+            closed_l = json.loads((s2 / "ledger.json").read_text())
+            closed_l["decisions"] = [{**d, "status": "verified", "implementation_ref": "i", "verification_ref": "v"} for d in closed_l["decisions"]]
+            closed_l["closeout"]["verified_decisions"] = [d["id"] for d in closed_l["decisions"]]
+            closed_l["closeout"]["deferred_decisions"] = ""
+            bad_close_ev = (json.dumps({
+                "action": "track_closed",
+                "at": NOW,
+                "data": closed_l["closeout"],
+                "event_id": "bad-close-1",
+            }, sort_keys=True) + "\n").encode()
+            (s2 / "ledger.json").write_bytes(reconcile.encoded(closed_l))
+            (s2 / "events.jsonl").write_bytes(pre_close + bad_close_ev)
+            self.assertEqual(extra.reconcile("--apply", p2["plan_id"]).returncode, 2)
+        finally:
+            extra.tearDown()
 
     def legacy_applied(self, case):
         _, reconcile = retention_modules()
