@@ -874,15 +874,51 @@ def assert_retained(retained):
 
 def recorded_pair(current, plan):
     """Ledger and events that must form one snapshot for this plan."""
-    canonical = json.loads(current["ledger.json"])
+    try:
+        canonical = json.loads(current["ledger.json"])
+    except (json.JSONDecodeError, UnicodeError):
+        return None, None
+    if not isinstance(canonical, dict):
+        return None, None
     if canonical.get("track_id") == plan["joined_track_id"]:
         return current.get("ledger.json"), current.get("events.jsonl")
     folder = f"archive/{plan['joined_track_id']}/"
-    return current.get(folder + "ledger.json"), current.get(folder + "events.jsonl")
+    ledger_bytes = current.get(folder + "ledger.json")
+    events_bytes = current.get(folder + "events.jsonl")
+    if isinstance(ledger_bytes, (bytes, bytearray)):
+        try:
+            archived = json.loads(
+                bytes(ledger_bytes).decode("utf-8"),
+                object_pairs_hook=reject_duplicate_keys,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return None, None
+        if not isinstance(archived, dict) or archived.get("status") != "closed":
+            return None, None
+    return ledger_bytes, events_bytes
 
 
-def valid_suffix_event(raw_line, plan, seen_event_ids):
-    """Validate one appended event line against the ledger event structure."""
+POST_RECONCILE_ACTIONS = {
+    "focus_started",
+    "shared_understanding_confirmed",
+    "decision_proposed",
+    "decision_deferred",
+    "decision_locked",
+    "ledger_compacted",
+    "decision_implemented",
+    "decision_verified",
+    "decision_reviewed",
+    "decision_reopened",
+    "decision_superseded",
+    "next_grill_recommended",
+    "track_paused",
+    "track_resumed",
+    "track_closed",
+}
+
+
+def valid_suffix_event(raw_line, plan, seen_event_ids, state):
+    """Validate and apply one appended post-reconcile event to expected state."""
     if not raw_line or b"\r" in raw_line:
         return False
     try:
@@ -906,7 +942,8 @@ def valid_suffix_event(raw_line, plan, seen_event_ids):
     if event_id in seen_event_ids:
         return False
     seen_event_ids.add(event_id)
-    if event["action"] in {"track_reconciled", "track_initialized"}:
+    action = event["action"]
+    if action not in POST_RECONCILE_ACTIONS:
         return False
     data = event["data"]
     if not isinstance(data, dict):
@@ -919,15 +956,106 @@ def valid_suffix_event(raw_line, plan, seen_event_ids):
         return False
     if "predecessor_track_id" in data:
         return False
+
+    status = state["status"]
+    focus = state["focus"]
+    decision_ids = state["decision_ids"]
+
+    if action == "focus_started":
+        if status != "active" or set(data) != {"domain", "cadence"}:
+            return False
+        domain = data["domain"]
+        cadence = data["cadence"]
+        if not isinstance(domain, str) or not domain.strip() or cadence not in {"sequential", "frontier-batch"}:
+            return False
+        state["focus"] = {"kind": "focus", "domain": domain.strip(), "cadence": cadence, "confirmed": False}
+    elif action == "shared_understanding_confirmed":
+        if status != "active" or focus is None or set(data) != {"summary"}:
+            return False
+        summary = data["summary"]
+        if not isinstance(summary, str) or not summary.strip():
+            return False
+        focus["confirmed"] = True
+        focus["summary"] = summary.strip()
+    elif action == "decision_proposed":
+        if status != "active" or focus is None or set(data) != {"decision_id", "scope", "revisit_when"}:
+            return False
+        decision_id = data["decision_id"]
+        if not isinstance(decision_id, str) or not decision_id or decision_id in decision_ids:
+            return False
+        decision_ids.add(decision_id)
+    elif action == "decision_deferred":
+        if status != "active" or not isinstance(data.get("decision_id"), str) or data["decision_id"] not in decision_ids:
+            return False
+        if not set(data).issubset({"decision_id", "scope", "revisit_when"}):
+            return False
+    elif action == "decision_locked":
+        if status != "active" or not isinstance(data.get("decision_id"), str) or data["decision_id"] not in decision_ids:
+            return False
+        if not {"decision_id", "scope", "gate_provider", "gate_overlock_risk"}.issubset(data):
+            return False
+    elif action == "ledger_compacted":
+        if status not in {"active", "paused"} or set(data) != {"archived_decision_ids", "trimmed_history_entries", "archive_ref"}:
+            return False
+        archived = data["archived_decision_ids"]
+        if not isinstance(archived, list) or not all(isinstance(item, str) and item in decision_ids for item in archived):
+            return False
+        if not isinstance(data["archive_ref"], str) or not data["archive_ref"].strip():
+            return False
+        state["compacted_ids"].update(archived)
+        state["compaction_archive_ref"] = data["archive_ref"]
+    elif action == "decision_implemented":
+        if status != "active" or focus is None or not focus.get("confirmed") or set(data) != {"decision_id"}:
+            return False
+        if not isinstance(data["decision_id"], str) or data["decision_id"] not in decision_ids:
+            return False
+    elif action in {"decision_verified", "decision_reviewed"}:
+        if status != "active" or not isinstance(data.get("decision_id"), str) or data["decision_id"] not in decision_ids:
+            return False
+    elif action == "decision_reopened":
+        if status not in {"active", "paused"} or set(data) != {"decision_id", "affected", "reason"}:
+            return False
+        if not isinstance(data["decision_id"], str) or data["decision_id"] not in decision_ids:
+            return False
+        if status == "paused":
+            state["paused_before"] = True
+        state["status"] = "active"
+        state["focus"] = {"kind": "reopen", "cadence": "sequential", "confirmed": False}
+    elif action == "decision_superseded":
+        if status != "active" or set(data) != {"decision_id", "replacement_id", "affected"}:
+            return False
+        did = data["decision_id"]
+        rid = data["replacement_id"]
+        if not isinstance(did, str) or not isinstance(rid, str) or did == rid or did not in decision_ids or rid not in decision_ids:
+            return False
+    elif action == "next_grill_recommended":
+        if status != "active" or not {"recommended", "alternatives", "reason", "recorded_at"}.issubset(data):
+            return False
+        state["recommendation"] = True
+    elif action == "track_paused":
+        if status != "active" or set(data) != {"reason", "next_safe_action", "artifact_refs", "paused_at"}:
+            return False
+        state["status"] = "paused"
+        state["paused_before"] = True
+        state["pause_reason"] = data["reason"]
+    elif action == "track_resumed":
+        if status != "paused" or set(data) != {"activation"}:
+            return False
+        state["status"] = "active"
+    elif action == "track_closed":
+        if status != "active":
+            return False
+        state["status"] = "closed"
+        state["closeout"] = data
     return True
 
 
-def pair_matches_receipt(ledger_bytes, events_bytes, plan, expected):
+def pair_matches_receipt(ledger_bytes, events_bytes, plan, expected, api=None):
     """Both sides of the committed pair must match the receipt projection.
 
     Later progress may extend that pair. A ledger from this plan paired with
     another plan's events, an unchanged event stream paired with a mutated
-    ledger, or a corrupt/foreign event suffix does not.
+    ledger, or a ledger whose state disagrees with the event suffix does not.
     """
     if not isinstance(ledger_bytes, (bytes, bytearray)) or not isinstance(events_bytes, (bytes, bytearray)):
         return False
@@ -950,6 +1078,21 @@ def pair_matches_receipt(ledger_bytes, events_bytes, plan, expected):
         return False
     if not events_bytes.endswith(b"\n"):
         return False
+    try:
+        ledger = json.loads(ledger_bytes.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
+        expected_ledger_obj = json.loads(expected_ledger.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    if not isinstance(ledger, dict) or not isinstance(expected_ledger_obj, dict):
+        return False
+    if ledger == expected_ledger_obj:
+        return False
+    if api is None:
+        import grilltrack_ledger as api
+    try:
+        api.validate_ledger(ledger)
+    except Exception:
+        return False
     seen_event_ids = set()
     for raw_line in expected_events[:-1].split(b"\n"):
         if not raw_line:
@@ -964,35 +1107,75 @@ def pair_matches_receipt(ledger_bytes, events_bytes, plan, expected):
         if not isinstance(expected_event, dict) or not isinstance(expected_event.get("event_id"), str):
             return False
         seen_event_ids.add(expected_event["event_id"])
+    state = {
+        "status": expected_ledger_obj["status"],
+        "focus": copy.deepcopy(expected_ledger_obj.get("current_focus")),
+        "decision_ids": {item["id"] for item in expected_ledger_obj["decisions"]},
+        "compacted_ids": set(expected_ledger_obj.get("compacted_decision_ids") or []),
+        "compaction_archive_ref": expected_ledger_obj.get("compaction_archive_ref"),
+        "recommendation": expected_ledger_obj.get("recommendation") is not None,
+        "paused_before": expected_ledger_obj.get("last_pause") is not None,
+        "pause_reason": None,
+        "closeout": expected_ledger_obj.get("closeout"),
+    }
     suffix = events_bytes[len(expected_events):]
     for raw_line in suffix[:-1].split(b"\n"):
-        if not valid_suffix_event(raw_line, plan, seen_event_ids):
+        if not valid_suffix_event(raw_line, plan, seen_event_ids, state):
             return False
-    try:
-        ledger = json.loads(ledger_bytes.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
-        expected_ledger_obj = json.loads(expected_ledger.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return False
-    if not isinstance(ledger, dict) or not isinstance(expected_ledger_obj, dict):
-        return False
     record = {
         "plan_id": plan["plan_id"],
         "snapshot_ref": plan["snapshot_ref"],
         "refs": plan["refs"],
     }
-    return (
-        ledger.get("track_id") == plan["joined_track_id"]
-        and ledger.get("reconciliation") == record
-        and ledger.get("schema_version") == expected_ledger_obj.get("schema_version")
-        and ledger.get("created_at") == expected_ledger_obj.get("created_at")
-        and ledger.get("status") in {"active", "paused", "closed"}
-        and isinstance(ledger.get("decisions"), list)
-    )
+    if (
+        ledger.get("track_id") != plan["joined_track_id"]
+        or ledger.get("reconciliation") != record
+        or ledger.get("schema_version") != expected_ledger_obj.get("schema_version")
+        or ledger.get("created_at") != expected_ledger_obj.get("created_at")
+        or ledger.get("title") != expected_ledger_obj.get("title")
+        or ledger.get("status") != state["status"]
+    ):
+        return False
+    focus = ledger.get("current_focus")
+    expected_focus = state["focus"]
+    if expected_focus is None:
+        if focus is not None:
+            return False
+    else:
+        if not isinstance(focus, dict):
+            return False
+        if focus.get("cadence") != expected_focus["cadence"] or focus.get("confirmed") is not expected_focus["confirmed"]:
+            return False
+        if expected_focus.get("kind") == "focus" and focus.get("domain") != expected_focus["domain"]:
+            return False
+        if "summary" in expected_focus and focus.get("summary") != expected_focus["summary"]:
+            return False
+    ledger_decisions = {item["id"] for item in ledger["decisions"]}
+    compacted_ids = set(ledger.get("compacted_decision_ids") or [])
+    if ledger_decisions | compacted_ids != state["decision_ids"]:
+        return False
+    if not state["compacted_ids"].issubset(compacted_ids):
+        return False
+    if state["compaction_archive_ref"] is not None and ledger.get("compaction_archive_ref") != state["compaction_archive_ref"]:
+        return False
+    if (ledger.get("recommendation") is not None) != state["recommendation"]:
+        return False
+    if state["status"] == "paused":
+        if not isinstance(ledger.get("pause"), dict) or ledger["pause"].get("reason") != state["pause_reason"]:
+            return False
+    elif state["paused_before"] and not isinstance(ledger.get("last_pause"), dict):
+        return False
+    if state["status"] == "closed":
+        if ledger.get("closeout") != state["closeout"]:
+            return False
+    elif ledger.get("closeout") is not None:
+        return False
+    return True
 
 
-def assert_completed_replay(current, plan, expected):
+def assert_completed_replay(current, plan, expected, api=None):
     ledger_bytes, events_bytes = recorded_pair(current, plan)
-    if pair_matches_receipt(ledger_bytes, events_bytes, plan, expected):
+    if pair_matches_receipt(ledger_bytes, events_bytes, plan, expected, api=api):
         return
     try:
         recorded = json.loads(ledger_bytes) if isinstance(ledger_bytes, (bytes, bytearray)) else {}
@@ -1008,7 +1191,15 @@ def matching_receipt(applied, expected_receipt):
     return applied.is_file() and applied.read_bytes() == expected_receipt
 
 
-def rollback(store, journal, old, new):
+def assert_unchanged_archives(store, expected, message):
+    current = target_files(store)
+    current_archives = {k: v for k, v in current.items() if k not in {"ledger.json", "events.jsonl"}}
+    expected_archives = {k: v for k, v in expected.items() if k not in {"ledger.json", "events.jsonl"}}
+    if current_archives != expected_archives:
+        raise ValueError(message)
+
+
+def rollback(store, journal, old, new, *, unlink_journal=True):
     # The caller holds the exclusive commit lock. Validate both target files
     # before writing either so a foreign file never leaves a partial rollback.
     ordinary_path(journal)
@@ -1026,7 +1217,8 @@ def rollback(store, journal, old, new):
         targets.append((path, old[name]))
     for path, content in targets:
         atomic(path, content)
-    journal.unlink()
+    if unlink_journal:
+        journal.unlink()
 
 
 def reconcile_command(store, args, api):
@@ -1079,7 +1271,7 @@ def reconcile_command(store, args, api):
             if applied.read_bytes() != expected_receipt:
                 raise ValueError("reconciliation receipt mismatch")
             assert_retained(retained)
-            assert_completed_replay(target_files(store), plan, new)
+            assert_completed_replay(target_files(store), plan, new, api=api)
             api.output({**plan, "already_applied": True, "applied": True})
             return
         if not journal.exists() and current != snapshots["current"]:
@@ -1099,7 +1291,7 @@ def reconcile_command(store, args, api):
                 raise ValueError("another reconciliation is interrupted")
             if matching_receipt(applied, expected_receipt) and not journal.is_file():
                 assert_retained(retained)
-                assert_completed_replay(target_files(store), plan, new)
+                assert_completed_replay(target_files(store), plan, new, api=api)
                 api.output({**plan, "already_applied": True, "applied": True})
                 return
             if journal.is_file() and applied.is_file():
@@ -1108,20 +1300,21 @@ def reconcile_command(store, args, api):
                 assert_retained(retained)
                 fresh = target_files(store)
                 ledger_bytes, events_bytes = recorded_pair(fresh, plan)
-                if pair_matches_receipt(ledger_bytes, events_bytes, plan, new):
+                if pair_matches_receipt(ledger_bytes, events_bytes, plan, new, api=api):
                     journal.unlink()
                     api.output({**plan, "already_applied": True, "applied": True})
                     return
                 raise ValueError("receipted reconciliation does not match the target; refusing rollback")
             if journal.is_file():
-                rollback(store, journal, snapshots["current"], new)
+                assert_unchanged_archives(store, snapshots["current"], "target changed before publication")
+                rollback(store, journal, snapshots["current"], new, unlink_journal=False)
             assert_unchanged_target(store, snapshots["current"], "target changed before publication")
             for path, content in retained.items():
                 immutable(path, content)
             assert_unchanged_target(store, snapshots["current"], "target changed while staging reconciliation")
             if matching_receipt(applied, expected_receipt):
                 assert_retained(retained)
-                assert_completed_replay(target_files(store), plan, new)
+                assert_completed_replay(target_files(store), plan, new, api=api)
                 api.output({**plan, "already_applied": True, "applied": True})
                 return
             state.joinpath("work").mkdir(exist_ok=True)
@@ -1153,7 +1346,7 @@ def reconcile_command(store, args, api):
                 committed = True
                 journal.unlink()
             except Exception:
-                if not committed:
+                if not committed and not applied.exists() and not applied.is_symlink():
                     rollback(store, journal, snapshots["current"], new)
                 raise
             api.output({**plan, "already_applied": False, "applied": True})

@@ -1658,6 +1658,158 @@ class CommitSerializationTests(unittest.TestCase):
             self.assertEqual((state / "ledger.json").read_bytes(), progressed_ledger)
             self.assertEqual((state / "events.jsonl").read_bytes(), mutated_events)
 
+    def test_replay_refuses_ledger_inconsistent_with_valid_suffix(self):
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        initial_ledger = (state / "ledger.json").read_bytes()
+        focus = case.cli("focus", "--domain", "integration", "--cadence", "sequential")
+        self.assertEqual(focus.returncode, 0, focus.stderr)
+        progressed_ledger = json.loads((state / "ledger.json").read_text())
+        progressed_events = (state / "events.jsonl").read_bytes()
+
+        missing_decision = copy.deepcopy(progressed_ledger)
+        missing_decision["decisions"] = missing_decision["decisions"][:-1]
+        closed_without_closeout = copy.deepcopy(progressed_ledger)
+        closed_without_closeout["status"] = "closed"
+        wrong_domain = copy.deepcopy(progressed_ledger)
+        wrong_domain["current_focus"]["domain"] = "different"
+
+        bad_ledgers = [
+            initial_ledger,
+            (json.dumps(missing_decision, indent=2, sort_keys=True) + "\n").encode(),
+            (json.dumps(closed_without_closeout, indent=2, sort_keys=True) + "\n").encode(),
+            (json.dumps(wrong_domain, indent=2, sort_keys=True) + "\n").encode(),
+        ]
+        for candidate in bad_ledgers:
+            (state / "ledger.json").write_bytes(candidate)
+            refused = case.reconcile("--apply", plan["plan_id"])
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("applied ledger and events do not match the receipt snapshot", refused.stderr)
+            self.assertEqual((state / "ledger.json").read_bytes(), candidate)
+            self.assertEqual((state / "events.jsonl").read_bytes(), progressed_events)
+
+    def test_replay_refuses_active_projection_in_archive(self):
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+        joined_ledger = (state / "ledger.json").read_bytes()
+        joined_events = (state / "events.jsonl").read_bytes()
+        archive_dir = state / "archive" / plan["joined_track_id"]
+        archive_dir.mkdir(parents=True)
+        (archive_dir / "ledger.json").write_bytes(joined_ledger)
+        (archive_dir / "events.jsonl").write_bytes(joined_events)
+        (state / "ledger.json").write_bytes(self.git_file("ledger.json"))
+        (state / "events.jsonl").write_bytes(self.git_file("events.jsonl"))
+        refused = case.reconcile("--apply", plan["plan_id"])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("applied track absent from current target history", refused.stderr)
+
+    def test_rollback_refuses_archive_drift_before_mutating_canonical(self):
+        case = self.case
+        plan = case.plan()
+        crash = case.reconcile("--apply", plan["plan_id"], failpoint="reconcile_crash_after_ledger")
+        self.assertEqual(crash.returncode, 86)
+        state = case.project / ".grilltrack"
+        journal = state / "work/reconcile-transaction.json"
+        new_ledger = (state / "ledger.json").read_bytes()
+        old_events = (state / "events.jsonl").read_bytes()
+        before_journal = journal.read_bytes()
+        archive_events = state / "archive/historical-0/events.jsonl"
+        drifted_archive = events(999, 1)
+        archive_events.write_bytes(drifted_archive)
+        refused = case.reconcile("--apply", plan["plan_id"])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("target changed before publication", refused.stderr)
+        self.assertEqual((state / "ledger.json").read_bytes(), new_ledger)
+        self.assertEqual((state / "events.jsonl").read_bytes(), old_events)
+        self.assertTrue(journal.is_file())
+        self.assertEqual(journal.read_bytes(), before_journal)
+        self.assertEqual(archive_events.read_bytes(), drifted_archive)
+
+    def test_post_receipt_link_cleanup_failure_preserves_forward_recovery(self):
+        from unittest.mock import patch
+        _, reconcile = retention_modules()
+        import grilltrack_ledger as api
+
+        case = self.case
+        plan = case.plan()
+        state = case.project / ".grilltrack"
+        receipt = state / "lineage" / plan["plan_id"] / "applied.json"
+        journal = state / "work" / "reconcile-transaction.json"
+        real_immutable = reconcile.immutable
+
+        def fail_after_receipt_link(path, data):
+            real_immutable(path, data)
+            if path == receipt:
+                raise OSError("injected cleanup failure after linking receipt")
+
+        args = SimpleNamespace(
+            base_ref=case.base,
+            current_ref=case.current,
+            incoming_ref=case.incoming,
+            title="Composed fixture",
+            adjudication_file=None,
+            apply=plan["plan_id"],
+        )
+        store = api.Store(str(case.project))
+        with patch.object(reconcile, "immutable", fail_after_receipt_link):
+            with self.assertRaises(api.LedgerError):
+                reconcile.reconcile_command(store, args, api)
+        self.assertTrue(receipt.is_file())
+        self.assertTrue(journal.is_file())
+        joined = json.loads((state / "ledger.json").read_text())
+        self.assertEqual(joined["track_id"], plan["joined_track_id"])
+
+        recovered = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertTrue(json.loads(recovered.stdout)["already_applied"])
+        self.assertFalse(journal.exists())
+        self.assertEqual(case.cli("validate").returncode, 0)
+
+    def test_v1_recovery_interrupted_before_republication_keeps_marker(self):
+        from unittest.mock import patch
+        _, reconcile = retention_modules()
+        import grilltrack_ledger as api
+
+        case = self.case
+        old = self.legacy_applied(case)
+        state = case.project / ".grilltrack"
+        projection = {name: (state / name).read_bytes() for name in ("ledger.json", "events.jsonl")}
+        (state / "lineage" / old["plan_id"] / "applied.json").unlink()
+        (state / "ledger.json").write_bytes(self.git_file("ledger.json"))
+        journal = state / "work/reconcile-transaction.json"
+        journal.write_text(json.dumps({"plan_id": old["plan_id"]}), encoding="utf-8")
+
+        class Interrupted(BaseException):
+            pass
+
+        args = SimpleNamespace(
+            base_ref=case.base,
+            current_ref=case.current,
+            incoming_ref=case.incoming,
+            title="Composed fixture",
+            adjudication_file=None,
+            apply=old["plan_id"],
+        )
+        store = api.Store(str(case.project))
+        with patch.object(reconcile, "assert_unchanged_target", side_effect=Interrupted):
+            with self.assertRaises(Interrupted):
+                reconcile.reconcile_command(store, args, api)
+        self.assertTrue(journal.is_file())
+        self.assertEqual((state / "ledger.json").read_bytes(), self.git_file("ledger.json"))
+
+        recovered = case.reconcile("--apply", old["plan_id"])
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(json.loads(recovered.stdout)["schema"], "grilltrack/reconcile/v1")
+        self.assertFalse(journal.exists())
+        self.assertEqual((state / "ledger.json").read_bytes(), projection["ledger.json"])
+        self.assertEqual((state / "events.jsonl").read_bytes(), projection["events.jsonl"])
+
     def legacy_applied(self, case):
         _, reconcile = retention_modules()
         import grilltrack_ledger as api
