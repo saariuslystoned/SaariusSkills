@@ -570,10 +570,23 @@ exit "$1"
         source = (
             SKILL / "scripts" / "grilltrack_ledger.py"
         ).read_text(encoding="utf-8")
-        self.assertNotIn("import subprocess", source)
+        # subprocess is allowed only for read-only worktree/branch discovery
+        # (git worktree list --porcelain, branch --show-current, rev-parse).
+        # Delivery runners and mutating git operations remain forbidden.
+        self.assertIn("import subprocess", source)
         self.assertNotIn("os.system", source)
+        self.assertNotIn("shell=True", source)
         self.assertNotIn("git push", source)
         self.assertNotIn("gh pr", source)
+        for forbidden in (
+            "git commit",
+            "git add",
+            "git checkout",
+            "git switch",
+            "worktree add",
+            "worktree remove",
+        ):
+            self.assertNotIn(forbidden, source)
 
     def test_phone_proof_skill_is_packaged_and_bounded(self) -> None:
         skill = (PHONE_PROOF_SKILL / "SKILL.md").read_text(encoding="utf-8")

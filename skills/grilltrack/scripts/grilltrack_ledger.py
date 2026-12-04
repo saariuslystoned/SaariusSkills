@@ -8,8 +8,10 @@ import copy
 import datetime as dt
 import json
 import os
+import posixpath
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -97,6 +99,221 @@ def validate_source_identity(value: str) -> str:
             "sha256:<64-lowercase-hex>"
         )
     return value
+
+
+def normalize_claimed_file(value: Any) -> str:
+    """Normalize a declared target file to a project-relative POSIX path."""
+    text = require_text(value, "target file")
+    text = text.replace("\\", "/").strip()
+    if text.startswith("/") or re.match(r"^[A-Za-z]:/", text):
+        raise LedgerError(
+            "target files must be project-relative paths, got: " + text
+        )
+    normalized = posixpath.normpath(text)
+    if normalized in (".", ""):
+        raise LedgerError("target file must name a file, got: " + text)
+    parts = [part for part in normalized.split("/") if part not in ("", ".")]
+    if any(part == ".." for part in parts):
+        raise LedgerError(
+            "target files must not contain '..', got: " + text
+        )
+    if parts and parts[0] == ".grilltrack":
+        raise LedgerError(
+            "target files must not claim .grilltrack state, got: " + text
+        )
+    return "/".join(parts)
+
+
+def normalize_claimed_files(values: Any) -> list[str]:
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        raise LedgerError("claimed_files must be an array")
+    return sorted({normalize_claimed_file(item) for item in values})
+
+
+def _git_text(project: Path, *args: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(project), *args],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+def _git_branch(project: Path) -> str | None:
+    branch = _git_text(project, "branch", "--show-current")
+    if branch:
+        return branch
+    ref = _git_text(project, "rev-parse", "--abbrev-ref", "HEAD")
+    if ref and ref != "HEAD":
+        return ref
+    return None
+
+
+def detect_worktree_context(project: Path, base_ref: str | None = None) -> dict[str, Any]:
+    """Best-effort worktree/branch/base detection; never fails hard."""
+    path = Path(project).expanduser().resolve()
+    branch = _git_branch(path)
+    is_git = _git_text(path, "rev-parse", "--show-toplevel") is not None
+    resolved_base: str | None = None
+    if base_ref is not None and str(base_ref).strip():
+        resolved_base = str(base_ref).strip()
+    elif is_git and _git_text(path, "rev-parse", "--verify", "refs/remotes/origin/main") is not None:
+        resolved_base = "origin/main"
+    return {"path": str(path), "branch": branch, "base_ref": resolved_base, "is_git": is_git}
+
+
+def _paths_equal(left: str | None, right: str | None) -> bool:
+    if left is None or right is None:
+        return True
+    try:
+        return str(Path(left).expanduser().resolve()) == str(
+            Path(right).expanduser().resolve()
+        )
+    except OSError:
+        return left == right
+
+
+def read_sibling_ledger(worktree: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Read a sibling worktree ledger read-only; never writes or raises."""
+    ledger_path = Path(worktree) / ".grilltrack" / "ledger.json"
+    if not ledger_path.is_file():
+        return None, None
+    try:
+        data = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"unreadable ledger: {exc}"
+    if not isinstance(data, dict):
+        return None, "ledger must be a JSON object"
+    return data, None
+
+
+def discover_sibling_tracks(project: Path) -> list[dict[str, Any]]:
+    """List git worktrees and their GrillTrack ledgers, read-only.
+
+    Falls back to the current directory alone when git worktrees are
+    unavailable (not a Git repo, old git, or timeout).
+    """
+    project = Path(project).expanduser().resolve()
+    current_branch = _git_branch(project)
+    entries: list[dict[str, Any]] = []
+    raw = _git_text(project, "worktree", "list", "--porcelain")
+    if raw is not None and raw.strip():
+        current: dict[str, Any] = {}
+        for line in raw.splitlines() + [""]:
+            if line.startswith("worktree "):
+                if current:
+                    entries.append(current)
+                current = {"worktree": line.split(" ", 1)[1].strip(), "branch": None}
+            elif line.startswith("branch "):
+                ref = line.split(" ", 1)[1].strip()
+                if ref.startswith("refs/heads/"):
+                    current["branch"] = ref[len("refs/heads/"):]
+            elif line == "":
+                if current:
+                    entries.append(current)
+                    current = {}
+            elif line == "detached" and current:
+                current["branch"] = None
+        if current:
+            entries.append(current)
+    if not entries:
+        entries = [{"worktree": str(project), "branch": current_branch}]
+    siblings: list[dict[str, Any]] = []
+    for entry in entries:
+        worktree = Path(entry["worktree"])
+        try:
+            resolved = str(worktree.expanduser().resolve())
+        except OSError:
+            resolved = str(worktree)
+        is_current = _paths_equal(resolved, str(project))
+        branch = entry.get("branch")
+        track_id: str | None = None
+        status: str | None = None
+        title: str | None = None
+        claimed_files: list[str] = []
+        ledger_error: str | None = None
+        data, error = read_sibling_ledger(worktree)
+        if error is not None:
+            ledger_error = error
+        elif data is not None:
+            track_id = data.get("track_id") if isinstance(data.get("track_id"), str) else None
+            status = data.get("status") if isinstance(data.get("status"), str) else None
+            title = data.get("title") if isinstance(data.get("title"), str) else None
+            raw_claims = data.get("claimed_files", [])
+            if isinstance(raw_claims, list):
+                claimed_files = sorted(
+                    {item for item in raw_claims if isinstance(item, str) and item.strip()}
+                )
+        siblings.append(
+            {
+                "worktree": resolved,
+                "branch": branch,
+                "is_current": is_current,
+                "track_id": track_id,
+                "status": status,
+                "title": title,
+                "claimed_files": claimed_files,
+                "ledger_error": ledger_error,
+            }
+        )
+    return siblings
+
+
+def find_overlaps(
+    claimed_files: list[str], siblings: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Deterministic same-file overlap between claims and live siblings."""
+    claims = set(claimed_files)
+    if not claims:
+        return []
+    overlaps: list[dict[str, Any]] = []
+    for sibling in siblings:
+        if sibling.get("is_current"):
+            continue
+        if sibling.get("status") not in {"active", "paused"}:
+            continue
+        if sibling.get("track_id") is None:
+            continue
+        for item in sibling.get("claimed_files", []):
+            if item in claims:
+                overlaps.append(
+                    {
+                        "file": item,
+                        "sibling_track_id": sibling["track_id"],
+                        "sibling_worktree": sibling["worktree"],
+                        "sibling_branch": sibling.get("branch"),
+                        "sibling_status": sibling.get("status"),
+                    }
+                )
+    overlaps.sort(key=lambda item: (item["file"], item["sibling_track_id"]))
+    return overlaps
+
+
+def check_overlap_or_fail(
+    project: Path, claimed_files: list[str]
+) -> None:
+    overlaps = find_overlaps(claimed_files, discover_sibling_tracks(project))
+    if overlaps:
+        detail = "; ".join(
+            f"{item['file']} claimed by track {item['sibling_track_id']!r} "
+            f"({item['sibling_status']} in {item['sibling_worktree']})"
+            for item in overlaps
+        )
+        raise LedgerError(
+            "concurrent worktree overlap (fail-closed; do not claim the same "
+            "file from two worktrees): " + detail + ". Choose a different "
+            "file, consolidate into one worktree, or coordinate with the "
+            "owning session."
+        )
 
 
 class Store:
@@ -393,6 +610,14 @@ def validate_ledger(ledger: Any) -> None:
             isinstance(item, str) and item.strip() for item in artifact_refs
         ):
             raise LedgerError(f"{label}.artifact_refs must be strings")
+        for optional_text in ("worktree_path", "pr_ref", "base_ref"):
+            value = record.get(optional_text)
+            if value is not None:
+                require_text(value, f"{label}.{optional_text}")
+        for optional_branch in ("worktree_branch",):
+            value = record.get(optional_branch)
+            if value is not None:
+                require_text(value, f"{label}.{optional_branch}")
 
     pause = ledger.get("pause")
     last_pause = ledger.get("last_pause")
@@ -402,6 +627,24 @@ def validate_ledger(ledger: Any) -> None:
         raise LedgerError("paused track requires an active pause record")
     if ledger["status"] != "paused" and pause is not None:
         raise LedgerError("only a paused track may have an active pause record")
+
+    worktree = ledger.get("worktree")
+    if worktree is not None:
+        if not isinstance(worktree, dict):
+            raise LedgerError("worktree must be an object or null")
+        require_text(worktree.get("path"), "worktree.path")
+        if worktree.get("branch") is not None:
+            require_text(worktree.get("branch"), "worktree.branch")
+        if worktree.get("base_ref") is not None:
+            require_text(worktree.get("base_ref"), "worktree.base_ref")
+    if "claimed_files" in ledger:
+        claims = ledger.get("claimed_files")
+        if not isinstance(claims, list) or not all(
+            isinstance(item, str) and item.strip() for item in claims
+        ):
+            raise LedgerError("claimed_files must be an array of strings")
+        if len(claims) != len(set(claims)):
+            raise LedgerError("claimed_files contains duplicates")
 
     focus = ledger.get("current_focus")
     if focus is not None:
@@ -631,8 +874,9 @@ def output(
     args: argparse.Namespace | None = None,
     decision_id: str | None = None,
     affected_count: int | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
-    if args is None or args.output == "full":
+    if args is None or getattr(args, "output", "full") == "full":
         print(json.dumps(ledger, indent=2, sort_keys=True))
         return
 
@@ -644,8 +888,8 @@ def output(
         },
         "updated_at": ledger["updated_at"],
         "durable_paths": {
-            "ledger": str(store.ledger_path),
-            "events": str(store.events_path),
+            "ledger": str(store.ledger_path) if store is not None else None,
+            "events": str(store.events_path) if store is not None else None,
         },
     }
     if decision_id is not None:
@@ -656,6 +900,8 @@ def output(
         }
     if affected_count is not None:
         receipt["affected_decision_count"] = affected_count
+    if extra:
+        receipt.update(extra)
     print(json.dumps(receipt, sort_keys=True))
 
 
@@ -711,6 +957,9 @@ def new_ledger(
     args: argparse.Namespace,
     mechanism: str,
     predecessor_track_id: str | None = None,
+    *,
+    worktree_context: dict[str, Any] | None = None,
+    claimed_files: list[str] | None = None,
 ) -> dict[str, Any]:
     track_id = (
         validate_id(args.track_id, "track_id")
@@ -718,6 +967,13 @@ def new_ledger(
         else f"gt-{dt.datetime.now(dt.timezone.utc):%Y%m%d%H%M%S}-{uuid.uuid4().hex[:6]}"
     )
     now = utc_now()
+    if worktree_context is None or not str(worktree_context.get("path") or "").strip():
+        worktree_context = detect_worktree_context(Path.cwd())
+    worktree = {
+        "path": str(worktree_context.get("path") or os.getcwd()),
+        "branch": worktree_context.get("branch"),
+        "base_ref": worktree_context.get("base_ref"),
+    }
     ledger = {
         "schema_version": SCHEMA_VERSION,
         "track_id": track_id,
@@ -731,6 +987,8 @@ def new_ledger(
         "closeout": None,
         "pause": None,
         "last_pause": None,
+        "claimed_files": sorted(set(claimed_files or [])),
+        "worktree": worktree,
         "last_activation": {"mechanism": mechanism, "at": now},
     }
     if predecessor_track_id:
@@ -738,15 +996,69 @@ def new_ledger(
     return ledger
 
 
+def _new_target_files(args: argparse.Namespace) -> list[str]:
+    return normalize_claimed_files(getattr(args, "target_file", None) or [])
+
+
 def command_init(store: Store, args: argparse.Namespace) -> None:
     mechanism = normalize_activation(args.activation)
     if store.state_dir.exists():
         raise LedgerError(f"state already exists: {store.state_dir}")
-    ledger = new_ledger(args, mechanism)
+    claimed_files = _new_target_files(args)
+    check_overlap_or_fail(store.project, claimed_files)
+    context = detect_worktree_context(store.project, getattr(args, "base_ref", None))
+    ledger = new_ledger(
+        args, mechanism, worktree_context=context, claimed_files=claimed_files
+    )
     store.initialize_dirs()
     store.write_projection(ledger)
-    store.replace_events("track_initialized", {"track_id": ledger["track_id"]})
+    store.replace_events(
+        "track_initialized",
+        {
+            "track_id": ledger["track_id"],
+            "claimed_files": claimed_files,
+            "worktree": context["path"],
+            "branch": context.get("branch"),
+        },
+    )
     output(ledger, store=store, args=args)
+
+
+def _new_closed_only_error(previous: dict[str, Any]) -> LedgerError:
+    status = previous.get("status")
+    track_id = previous.get("track_id", "<unknown>")
+    if status == "paused":
+        return LedgerError(
+            "start a next track only after the current track is closed: "
+            f"current track {track_id!r} is paused in this worktree "
+            f"({store_worktree_hint(previous)}); run `resume` to continue "
+            "the paused track, close it only when the cycle is done, or "
+            "create a separate isolated worktree/branch for a concurrent "
+            "track — `new` never overwrites a paused track"
+        )
+    if status == "active":
+        return LedgerError(
+            "start a next track only after the current track is closed: "
+            f"current track {track_id!r} is active in this worktree "
+            f"({store_worktree_hint(previous)}); pause it for bounce-back, "
+            "close it only when done, or use a separate isolated "
+            "worktree/branch for a concurrent track — `new` never overwrites "
+            "an active track"
+        )
+    return LedgerError("start a next track only after the current track is closed")
+
+
+def store_worktree_hint(previous: dict[str, Any]) -> str:
+    worktree = previous.get("worktree") if isinstance(previous.get("worktree"), dict) else {}
+    path = worktree.get("path")
+    branch = worktree.get("branch")
+    if path and branch:
+        return f"worktree {path}, branch {branch}"
+    if path:
+        return f"worktree {path}"
+    if branch:
+        return f"branch {branch}"
+    return "this worktree"
 
 
 def command_new(store: Store, args: argparse.Namespace) -> None:
@@ -776,14 +1088,16 @@ def command_new(store: Store, args: argparse.Namespace) -> None:
                     "cannot recover a new track rollover from this stage"
                 )
         elif previous["status"] != "closed":
-            raise LedgerError("start a next track only after the current track is closed")
+            raise _new_closed_only_error(previous)
         elif previous["track_id"] != rollover["predecessor_track_id"]:
             raise LedgerError(
                 "unmatched rollover state for current track"
             )
     else:
         if previous["status"] != "closed":
-            raise LedgerError("start a next track only after the current track is closed")
+            raise _new_closed_only_error(previous)
+        claimed_files = _new_target_files(args)
+        check_overlap_or_fail(store.project, claimed_files)
         predecessor_track_id = previous["track_id"]
         if args.track_id:
             successor_track_id = validate_id(args.track_id, "track_id")
@@ -834,6 +1148,9 @@ def command_new(store: Store, args: argparse.Namespace) -> None:
         else:
             if previous["status"] != "closed":
                 raise LedgerError("cannot recover a new track rollover from this state")
+            successor_context = detect_worktree_context(
+                store.project, getattr(args, "base_ref", None)
+            )
             ledger = new_ledger(
                 argparse.Namespace(
                     track_id=successor_track_id,
@@ -841,6 +1158,8 @@ def command_new(store: Store, args: argparse.Namespace) -> None:
                 ),
                 mechanism,
                 predecessor_track_id,
+                worktree_context=successor_context,
+                claimed_files=_new_target_files(args),
             )
             store.write_projection(ledger)
             fail_if_requested("after_ledger")
@@ -872,6 +1191,11 @@ def command_new(store: Store, args: argparse.Namespace) -> None:
 def command_focus(store: Store, args: argparse.Namespace) -> None:
     ledger = store.load()
     require_active(ledger)
+    claimed = _new_target_files(args)
+    existing = list(ledger.get("claimed_files") or [])
+    merged = sorted(set(existing).union(claimed))
+    check_overlap_or_fail(store.project, claimed)
+    ledger["claimed_files"] = merged
     ledger["current_focus"] = {
         "domain": require_text(args.domain, "domain"),
         "cadence": args.cadence,
@@ -883,7 +1207,11 @@ def command_focus(store: Store, args: argparse.Namespace) -> None:
     store.persist(
         ledger,
         "focus_started",
-        {"domain": args.domain, "cadence": args.cadence},
+        {
+            "domain": args.domain,
+            "cadence": args.cadence,
+            "claimed_files": merged,
+        },
     )
     output(ledger, store=store, args=args)
 
@@ -1420,6 +1748,20 @@ def command_recommend(store: Store, args: argparse.Namespace) -> None:
 def command_pause(store: Store, args: argparse.Namespace) -> None:
     ledger = store.load()
     require_active(ledger)
+    context = detect_worktree_context(
+        store.project, getattr(args, "base_ref", None)
+    )
+    worktree_path = (
+        str(getattr(args, "worktree_path", "") or "").strip() or context["path"]
+    )
+    branch = (
+        str(getattr(args, "branch", "") or "").strip()
+        or context.get("branch")
+    )
+    pr_ref = str(getattr(args, "pr_ref", "") or "").strip() or None
+    base_ref = str(getattr(args, "base_ref", "") or "").strip() or context.get(
+        "base_ref"
+    )
     pause_record = {
         "reason": require_text(args.reason, "reason"),
         "next_safe_action": require_text(
@@ -1429,9 +1771,19 @@ def command_pause(store: Store, args: argparse.Namespace) -> None:
             require_text(item, "artifact ref") for item in args.artifact_ref
         ],
         "paused_at": utc_now(),
+        "worktree_path": worktree_path,
+        "worktree_branch": branch,
+        "pr_ref": pr_ref,
+        "base_ref": base_ref,
     }
     ledger["status"] = "paused"
     ledger["pause"] = pause_record
+    # Refresh the live worktree projection so resume/status detect drift.
+    ledger["worktree"] = {
+        "path": worktree_path,
+        "branch": branch,
+        "base_ref": base_ref,
+    }
     store.persist(ledger, "track_paused", copy.deepcopy(pause_record))
     output(ledger, store=store, args=args)
 
@@ -1442,11 +1794,49 @@ def command_resume(store: Store, args: argparse.Namespace) -> None:
     require_mutable(ledger)
     if ledger["status"] != "paused":
         raise LedgerError("only a paused track can be resumed")
+    pause_record = ledger.get("pause") if isinstance(ledger.get("pause"), dict) else {}
+    worktree_obj = ledger.get("worktree") if isinstance(ledger.get("worktree"), dict) else {}
+    recorded_worktree = pause_record.get("worktree_path") or worktree_obj.get("path")
+    recorded_branch = pause_record.get("worktree_branch", worktree_obj.get("branch"))
+    recorded_pr = pause_record.get("pr_ref")
+    recorded_base = pause_record.get("base_ref") or worktree_obj.get("base_ref")
+    next_action = pause_record.get("next_safe_action")
+    context = detect_worktree_context(store.project, None)
+    current_worktree = context["path"]
+    current_branch = context.get("branch")
+    worktree_matches = _paths_equal(recorded_worktree, current_worktree)
+    branch_matches = (
+        recorded_branch is None
+        or current_branch is None
+        or str(recorded_branch) == str(current_branch)
+    )
+    resume_report = {
+        "track_id": ledger["track_id"],
+        "track_title": ledger.get("title"),
+        "recorded_worktree": recorded_worktree,
+        "recorded_branch": recorded_branch,
+        "recorded_pr_ref": recorded_pr,
+        "recorded_base_ref": recorded_base,
+        "next_safe_action": next_action,
+        "current_worktree": current_worktree,
+        "current_branch": current_branch,
+        "worktree_matches_recorded": worktree_matches,
+        "branch_matches_recorded": branch_matches,
+    }
     complete_active_pause(ledger)
     ledger["status"] = "active"
     ledger["last_activation"] = {"mechanism": mechanism, "at": utc_now()}
-    store.persist(ledger, "track_resumed", {"activation": mechanism})
-    output(ledger, store=store, args=args)
+    ledger["worktree"] = {
+        "path": current_worktree,
+        "branch": current_branch,
+        "base_ref": recorded_base or context.get("base_ref"),
+    }
+    store.persist(
+        ledger,
+        "track_resumed",
+        {"activation": mechanism, "resume": resume_report},
+    )
+    output(ledger, store=store, args=args, extra={"resume": resume_report})
 
 
 def command_close(store: Store, args: argparse.Namespace) -> None:
@@ -1500,6 +1890,53 @@ def command_close(store: Store, args: argparse.Namespace) -> None:
     output(ledger, store=store, args=args)
 
 
+def command_status(store: Store, args: argparse.Namespace) -> None:
+    """Cross-worktree discovery: current track + siblings + overlaps."""
+    context = detect_worktree_context(store.project, None)
+    siblings = discover_sibling_tracks(store.project)
+    ledger: dict[str, Any] | None = None
+    ledger_error: str | None = None
+    if store.ledger_path.is_file():
+        try:
+            ledger = store.load()
+        except LedgerError as exc:
+            ledger_error = str(exc)
+    elif store.ledger_path.is_symlink():
+        ledger_error = "ledger path is a symlink"
+    current_claims: list[str] = []
+    if ledger is not None:
+        raw_claims = ledger.get("claimed_files", [])
+        if isinstance(raw_claims, list):
+            current_claims = sorted(
+                {item for item in raw_claims if isinstance(item, str)}
+            )
+    overlaps = find_overlaps(current_claims, siblings)
+    status_payload: dict[str, Any] = {
+        "project": str(store.project),
+        "current_worktree": context["path"],
+        "current_branch": context.get("branch"),
+        "current_base_ref": context.get("base_ref"),
+        "track": None,
+        "worktrees": siblings,
+        "overlaps": overlaps,
+        "has_overlap": bool(overlaps),
+    }
+    if ledger is not None:
+        status_payload["track"] = {
+            "id": ledger.get("track_id"),
+            "status": ledger.get("status"),
+            "title": ledger.get("title"),
+            "worktree": ledger.get("worktree"),
+            "claimed_files": current_claims,
+            "pause": ledger.get("pause"),
+            "last_pause": ledger.get("last_pause"),
+            "decision_count": len(ledger.get("decisions") or []),
+        }
+    if ledger_error is not None:
+        status_payload["ledger_error"] = ledger_error
+    print(json.dumps(status_payload, indent=2, sort_keys=True))
+
+
 def add_output_option(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--output",
@@ -1522,6 +1959,16 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--activation", default="implicit")
     init.add_argument("--title", required=True)
     init.add_argument("--track-id")
+    init.add_argument(
+        "--target-file",
+        action="append",
+        default=[],
+        help="declared target file owned by this track (project-relative; repeatable)",
+    )
+    init.add_argument(
+        "--base-ref",
+        help="intended base ref for this worktree (e.g. origin/main or a stacked PR branch)",
+    )
     add_output_option(init)
     init.set_defaults(handler=command_init)
 
@@ -1531,8 +1978,24 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_argument("--activation", default="implicit")
     new.add_argument("--title", required=True)
     new.add_argument("--track-id")
+    new.add_argument(
+        "--target-file",
+        action="append",
+        default=[],
+        help="declared target file owned by this track (project-relative; repeatable)",
+    )
+    new.add_argument(
+        "--base-ref",
+        help="intended base ref for this worktree (e.g. origin/main or a stacked PR branch)",
+    )
     add_output_option(new)
     new.set_defaults(handler=command_new)
+
+    status = subparsers.add_parser(
+        "status",
+        help="show current track plus sibling worktree tracks and same-file overlaps",
+    )
+    status.set_defaults(handler=command_status)
 
     show = subparsers.add_parser("show", help="print the current ledger")
     show.set_defaults(handler=lambda store, args: output(store.load()))
@@ -1549,6 +2012,12 @@ def build_parser() -> argparse.ArgumentParser:
     focus.add_argument("--domain", required=True)
     focus.add_argument("--cadence", choices=sorted(CADENCES), required=True)
     focus.add_argument("--summary", default="")
+    focus.add_argument(
+        "--target-file",
+        action="append",
+        default=[],
+        help="declared target file owned by the focused grill (repeatable)",
+    )
     add_output_option(focus)
     focus.set_defaults(handler=command_focus)
 
@@ -1716,6 +2185,10 @@ def build_parser() -> argparse.ArgumentParser:
     pause.add_argument("--reason", required=True)
     pause.add_argument("--next-safe-action", required=True)
     pause.add_argument("--artifact-ref", action="append", default=[])
+    pause.add_argument("--worktree-path", help="worktree path to record (default: detected)")
+    pause.add_argument("--branch", help="branch to record (default: detected)")
+    pause.add_argument("--pr-ref", help="PR ref to record (e.g. PR url or number)")
+    pause.add_argument("--base-ref", help="intended base ref (default: origin/main when present)")
     add_output_option(pause)
     pause.set_defaults(handler=command_pause)
 
