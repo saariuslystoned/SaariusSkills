@@ -17,6 +17,7 @@ import sys
 import tempfile
 from typing import Any, Sequence
 import xml.etree.ElementTree as ET
+import zlib
 
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -182,7 +183,16 @@ def _parse_a11y_tree_xml(xml_text: str) -> dict[str, Any]:
     return {"parser": "xml", "node_count": node_count, "texts": texts}
 
 
+def _xml_without_comments(xml_text: str) -> str:
+    stripped = re.sub(r"<!--.*?-->", "", xml_text, flags=re.DOTALL)
+    open_comment = stripped.find("<!--")
+    if open_comment != -1:
+        stripped = stripped[:open_comment]
+    return stripped
+
+
 def _parse_a11y_tree_regex(xml_text: str) -> dict[str, Any]:
+    xml_text = _xml_without_comments(xml_text)
     matches: list[tuple[int, str]] = []
     for pattern in (_TEXT_ATTR_PATTERN, _CONTENT_DESC_ATTR_PATTERN):
         for match in pattern.finditer(xml_text):
@@ -328,6 +338,10 @@ def select_physical_display(
     return displays[0]
 
 
+def _malformed_png(message: str) -> PhoneProofError:
+    return PhoneProofError("CAPTURE_MALFORMED_PNG", message, exit_code=3)
+
+
 def inspect_png(data: bytes) -> dict[str, Any]:
     if not data.startswith(PNG_SIGNATURE):
         raise PhoneProofError(
@@ -335,19 +349,46 @@ def inspect_png(data: bytes) -> dict[str, Any]:
             "Capture bytes do not begin with a PNG signature; a display warning may have polluted stdout.",
             exit_code=3,
         )
-    if len(data) < 33 or data[12:16] != b"IHDR":
-        raise PhoneProofError(
-            "CAPTURE_MALFORMED_PNG",
-            "Capture is missing a valid PNG IHDR chunk.",
-            exit_code=3,
-        )
-    width, height = struct.unpack(">II", data[16:24])
-    if width <= 0 or height <= 0 or b"IEND" not in data[-32:]:
-        raise PhoneProofError(
-            "CAPTURE_MALFORMED_PNG",
-            "Capture has invalid dimensions or no terminal IEND chunk.",
-            exit_code=3,
-        )
+    offset = len(PNG_SIGNATURE)
+    width: int | None = None
+    height: int | None = None
+    seen_ihdr = False
+    while offset < len(data):
+        if offset + 8 > len(data):
+            raise _malformed_png("Capture PNG chunk header is truncated.")
+        length = struct.unpack(">I", data[offset : offset + 4])[0]
+        chunk_type = data[offset + 4 : offset + 8]
+        start = offset + 8
+        end = start + length
+        if end + 4 > len(data):
+            raise _malformed_png("Capture PNG chunk extends past the file.")
+        chunk_data = data[start:end]
+        crc_got = struct.unpack(">I", data[end : end + 4])[0]
+        crc = zlib.crc32(chunk_data, zlib.crc32(chunk_type)) & 0xFFFFFFFF
+        if crc != crc_got:
+            raise _malformed_png("Capture PNG chunk CRC does not match.")
+        offset = end + 4
+        if not seen_ihdr:
+            if chunk_type != b"IHDR" or length != 13:
+                raise _malformed_png("Capture is missing a valid PNG IHDR chunk.")
+            width, height = struct.unpack(">II", chunk_data[:8])
+            if width <= 0 or height <= 0:
+                raise _malformed_png(
+                    "Capture has invalid dimensions or no terminal IEND chunk."
+                )
+            seen_ihdr = True
+        elif chunk_type == b"IHDR":
+            raise _malformed_png("Capture is missing a valid PNG IHDR chunk.")
+        if chunk_type == b"IEND":
+            if length != 0 or offset != len(data):
+                raise _malformed_png(
+                    "Capture has invalid dimensions or no terminal IEND chunk."
+                )
+            break
+    else:
+        raise _malformed_png("Capture has invalid dimensions or no terminal IEND chunk.")
+    if width is None or height is None:
+        raise _malformed_png("Capture is missing a valid PNG IHDR chunk.")
     return {
         "width": width,
         "height": height,
@@ -357,24 +398,59 @@ def inspect_png(data: bytes) -> dict[str, Any]:
     }
 
 
+# macOS redirects these root directories with a relative link. Follow only that
+# one hop; every other symlink is an untrusted write target.
+_ROOT_LINK_ALLOWLIST = frozenset({"/tmp", "/var"})
+
+
+def _output_path(raw: str) -> Path:
+    path = Path(os.path.abspath(Path(raw).expanduser()))
+    parts = [part for part in path.parts[1:] if part not in {"", "."}]
+    current = Path(path.anchor)
+    index = 0
+    rewrote_root_link = False
+    while index < len(parts):
+        candidate = current / parts[index]
+        if candidate.is_symlink():
+            link_target = os.readlink(candidate)
+            if (
+                not rewrote_root_link
+                and str(candidate) in _ROOT_LINK_ALLOWLIST
+                and not os.path.isabs(link_target)
+            ):
+                rewrote_root_link = True
+                parts = [*Path(link_target).parts, *parts[index + 1 :]]
+                index = 0
+                current = Path(path.anchor)
+                continue
+            raise PhoneProofError(
+                "OUTPUT_SYMLINK",
+                "Refusing to write through a symlink.",
+                exit_code=3,
+            )
+        current = candidate
+        index += 1
+    return current
+
+
 def _atomic_write(path: Path, data: bytes, *, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle = tempfile.NamedTemporaryFile(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        delete=False,
-    )
-    temp_path = Path(handle.name)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=os.fspath(path.parent))
+    temp_path = Path(temporary)
     try:
-        with handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(temp_path, mode)
+            os.fchmod(handle.fileno(), mode)
         os.replace(temp_path, path)
     finally:
-        if temp_path.exists():
-            temp_path.unlink()
+        try:
+            os.lstat(temp_path)
+        except FileNotFoundError:
+            pass
+        else:
+            os.unlink(temp_path)
 
 
 def _emit(payload: dict[str, Any], *, pretty: bool) -> None:
@@ -402,7 +478,7 @@ def capture(args: argparse.Namespace) -> int:
     data = bytes(_require_ok(process, operation="physical display capture"))
     inspected = inspect_png(data)
     suspicious = inspected["bytes"] < args.min_bytes
-    output = Path(args.output).expanduser().resolve()
+    output = _output_path(args.output)
     _atomic_write(output, data)
     payload = {
         "schema": CAPTURE_SCHEMA,
@@ -420,7 +496,7 @@ def capture(args: argparse.Namespace) -> int:
         },
     }
     if args.manifest:
-        manifest = Path(args.manifest).expanduser().resolve()
+        manifest = _output_path(args.manifest)
         _atomic_write(
             manifest,
             (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
@@ -482,7 +558,7 @@ def tree(args: argparse.Namespace) -> int:
     empty = parsed["node_count"] == 0
     output_path: Path | None = None
     if args.output:
-        output_path = Path(args.output).expanduser().resolve()
+        output_path = _output_path(args.output)
         _atomic_write(output_path, raw)
     payload = {
         "schema": TREE_SCHEMA,
@@ -500,12 +576,14 @@ def tree(args: argparse.Namespace) -> int:
         },
     }
     if args.manifest:
-        manifest = Path(args.manifest).expanduser().resolve()
+        manifest = _output_path(args.manifest)
         _atomic_write(
             manifest,
             (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
         )
     _emit(payload, pretty=args.pretty)
+    if not device_temp_removed:
+        return 3
     return 0 if not empty or args.allow_empty else 4
 
 
