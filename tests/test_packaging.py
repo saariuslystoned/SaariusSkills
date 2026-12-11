@@ -523,6 +523,29 @@ exit "$1"
         self.assertIn("Do not cleanly close", contract)
         self.assertIn("Do not impose this requirement", contract)
 
+    def test_state_machine_verification_reference_is_packaged(self) -> None:
+        skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+        normalized_skill = " ".join(skill.split())
+        guide_path = SKILL / "references" / "state-machine-verification.md"
+        self.assertTrue(guide_path.is_file())
+        guide = guide_path.read_text(encoding="utf-8")
+
+        self.assertIn(
+            "[references/state-machine-verification.md](references/state-machine-verification.md)",
+            skill,
+        )
+        self.assertIn(
+            "Do not load the state-machine verification guide",
+            normalized_skill,
+        )
+        self.assertIn("Do not load this guide for visual", guide)
+        self.assertIn("Safety", guide)
+        self.assertIn("Liveness", guide)
+        self.assertIn("Keep TLA+ local at design-time", guide)
+        self.assertIn("fast-check", guide)
+        self.assertIn("Delete test bloat before adding volume", guide)
+        self.assertIn("scheduled full sweeps", guide)
+
     def test_font_system_grill_is_packaged(self) -> None:
         frontend = (
             SKILL / "references" / "grill-frontend" / "README.md"
