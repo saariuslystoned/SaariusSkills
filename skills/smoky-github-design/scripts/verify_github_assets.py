@@ -14,9 +14,12 @@ Validates:
 from __future__ import annotations
 
 import argparse
+import errno
 import html
 import json
+import os
 import re
+import stat
 import struct
 import sys
 import urllib.parse
@@ -115,8 +118,53 @@ def parse_svg_dimensions(data: bytes) -> tuple[int, int]:
     raise ValueError("SVG missing numeric viewBox or width/height attributes")
 
 
-def inspect_image(path: Path) -> dict[str, Any]:
-    data = path.read_bytes()
+def _resolve_regular_target(path: Path, *, strict: bool = False) -> Path:
+    """Resolve symlinks, converting symlink-loop RuntimeError into ELOOP OSError."""
+    try:
+        if strict:
+            # Verify every intermediate path component via the kernel (including Python 3.9).
+            os.stat(path)
+        return path.resolve(strict=strict)
+    except RuntimeError as exc:
+        raise OSError(errno.ELOOP, str(exc), str(path)) from exc
+
+
+def _read_regular_file_bytes(
+    path: Path,
+    *,
+    resolved: Path | None = None,
+    expected_stat: os.stat_result | None = None,
+) -> bytes:
+    """Open a resolved target non-blockingly and read bytes only for a regular file."""
+    if resolved is None:
+        if expected_stat is None:
+            expected_stat = os.stat(path)
+        target = _resolve_regular_target(path, strict=True)
+    else:
+        target = resolved
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target, flags)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Not a regular file: {path}")
+        if expected_stat is not None and (
+            st.st_dev != expected_stat.st_dev or st.st_ino != expected_stat.st_ino
+        ):
+            raise OSError(errno.ELOOP, f"Path changed during open: {path}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+def inspect_image(path: Path, data: bytes | None = None) -> dict[str, Any]:
+    if data is None:
+        data = _read_regular_file_bytes(path)
     suffix = path.suffix.lower()
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         fmt = "png"
@@ -151,9 +199,10 @@ def check_role(
     max_bytes: int = GITHUB_ONE_MIB,
 ) -> list[str]:
     errors: list[str] = []
-    if info["bytes"] > max_bytes:
+    # GitHub settings upload rejects a file at the 1,048,576-byte cap (strict <).
+    if info["bytes"] >= max_bytes:
         errors.append(
-            f"{role} ({info['path']}) exceeds byte cap: {info['bytes']} > {max_bytes}"
+            f"{role} ({info['path']}) exceeds byte cap: {info['bytes']} >= {max_bytes}"
         )
     w, h = info["width"], info["height"]
     if w <= 0 or h <= 0:
@@ -208,244 +257,440 @@ def _normalize_ref_label(label: str) -> str:
     return re.sub(r"\s+", " ", label.strip()).casefold()
 
 
-def _peel_blockquotes(line: str, max_depth: int | None = None) -> tuple[int, str]:
-    """Peel CommonMark leading '>' markers, returning (bq_depth, remainder_expanded)."""
-    expanded = line.expandtabs(4)
-    depth = 0
-    while max_depth is None or depth < max_depth:
-        stripped = expanded.lstrip(" ")
-        lead = len(expanded) - len(stripped)
-        if lead <= 3 and stripped.startswith(">"):
-            depth += 1
-            after = stripped[1:]
-            if after.startswith(" "):
-                after = after[1:]
-            expanded = after
-        else:
-            break
-    return depth, expanded
+_PARAGRAPH_INTERRUPT_HTML_TAGS = frozenset(
+    {
+        "address", "article", "aside", "base", "basefont", "blockquote", "body",
+        "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir",
+        "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+        "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header",
+        "hr", "html", "iframe", "legend", "li", "link", "main", "menu", "menuitem",
+        "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search",
+        "section", "source", "summary", "table", "tbody", "td", "tfoot", "th",
+        "thead", "title", "tr", "track", "ul",
+    }
+)
+
+
+class _BlockContainer:
+    """Open CommonMark container frame (blockquote or list item)."""
+
+    __slots__ = ("kind", "content_indent", "has_content", "saw_blank")
+
+    def __init__(
+        self,
+        kind: str,
+        content_indent: int = 0,
+        has_content: bool = True,
+        saw_blank: bool = False,
+    ) -> None:
+        self.kind = kind
+        self.content_indent = content_indent
+        self.has_content = has_content
+        self.saw_blank = saw_blank
+
+
+def _can_interrupt_paragraph(
+    lead: int, stripped: str, *, exiting_container: bool = False
+) -> bool:
+    if lead > 3:
+        return False
+    if stripped.startswith(">"):
+        return True
+    if re.match(
+        r"^(?:-[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$",
+        stripped.strip(),
+    ):
+        return True
+    if re.match(r"^#{1,6}(?:[ \t]+|$)", stripped):
+        return True
+    m_fence = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+    if m_fence and ("`" not in m_fence.group(2) if m_fence.group(1)[0] == "`" else True):
+        return True
+    if stripped.startswith("<!--"):
+        return True
+    if re.match(
+        r"^<(?:pre|script|style|textarea)(?:[\s>]|$)|^<![A-Za-z]|^<\?",
+        stripped,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    m_tag = re.match(r"^</?([A-Za-z][A-Za-z0-9-]*)(?:[\s/>]|$)", stripped)
+    if m_tag and m_tag.group(1).lower() in _PARAGRAPH_INTERRUPT_HTML_TAGS:
+        return True
+    if exiting_container and re.match(r"^(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]|$)", stripped):
+        return True
+    m_list = re.match(r"^([-*+]|[0-9]{1,9}[.)])[ \t]+\S", stripped)
+    if m_list:
+        marker = m_list.group(1)
+        if not ("0" <= marker[0] <= "9"):
+            return True
+        return int(marker[:-1]) == 1
+    return False
+
+
+_HTML_MEDIA_TAG_RE = re.compile(
+    r"<(?:img|source|video|object|embed|image)\b(?:[^>'\"/]|/[^>]|\"[^\"]*\"|'[^']*')*/?>",
+    flags=re.IGNORECASE,
+)
+_REF_DEF_HEAD_RE = re.compile(r"^[ ]{0,3}\[(?!\^)(?:\\.|[^\[\]\\])+\]:[ \t]*(.*)$")
+_REF_DEST_RE = r"(?:<(?:\\.|[^<>\n\\])*>|(?:\([^\s()]*\)|[^\s()<>])+)"
+_REF_TITLE_RE = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))"""
+_REF_DEST_ONLY_RE = re.compile(rf"^{_REF_DEST_RE}[ \t]*$")
+_REF_DEST_TITLE_RE = re.compile(rf"^{_REF_DEST_RE}[ \t]+{_REF_TITLE_RE}[ \t]*$")
+_REF_TITLE_ONLY_RE = re.compile(rf"^{_REF_TITLE_RE}[ \t]*$")
+
+
+def _extract_html_media_fragment(text: str) -> str:
+    return " ".join(_HTML_MEDIA_TAG_RE.findall(text))
 
 
 def _strip_code_and_comments(markdown_text: str) -> str:
-    out_lines: list[str] = []
+    blocks_out: list[str] = []
+    current_block: list[str] = []
+    containers: list[_BlockContainer] = []
+    leaf: str | None = None
     fence_char = ""
     fence_len = 0
-    fence_bq = 0
-    fence_list_depth = 0
-    in_indented_code = False
-    in_html_block = False
-    in_html_comment = False
-    comment_bq = 0
-    comment_list_depth = 0
     raw_html_close: str | None = None
-    raw_html_bq = 0
-    raw_html_list_depth = 0
-    in_paragraph = False
-    prev_bq = 0
-    list_stack: list[int] = []
+
+    def flush_block() -> None:
+        if current_block:
+            blocks_out.append("".join(current_block))
+            current_block.clear()
+
+    def append_paragraph_line(line_text: str, eol: str) -> None:
+        # A link reference definition cannot interrupt an already-open paragraph.
+        if leaf == "paragraph" and re.match(r"^[ ]{0,3}\[[^\^\]]+\]:", line_text):
+            current_block.append("    " + line_text + eol)
+        else:
+            current_block.append(line_text + eol)
 
     for line in markdown_text.splitlines(keepends=True):
         nl = "\n" if line.endswith("\n") else ""
-        bq_depth, body = _peel_blockquotes(
-            line, max_depth=fence_bq if fence_char else None
-        )
-        body_no_eol = body.rstrip("\r\n")
-        stripped = body_no_eol.lstrip(" ")
-        col_indent = len(body_no_eol) - len(stripped)
-        is_blank = stripped == ""
+        body_line = line.expandtabs(4).rstrip("\r\n")
+        pos = 0
+        matched = 0
 
-        if bq_depth != prev_bq:
-            if fence_char and bq_depth < fence_bq:
-                fence_char = ""
-                fence_len = 0
-            if in_html_comment and bq_depth < comment_bq:
-                in_html_comment = False
-            if raw_html_close is not None and bq_depth < raw_html_bq:
-                raw_html_close = None
-            in_indented_code = False
-            in_html_block = False
-            if bq_depth > prev_bq or is_blank:
-                in_paragraph = False
-            list_stack.clear()
-            prev_bq = bq_depth
-
-        if not is_blank:
-            while list_stack and col_indent < list_stack[-1]:
-                list_stack.pop()
-            if fence_char and len(list_stack) < fence_list_depth:
-                fence_char = ""
-                fence_len = 0
-            if in_html_comment and len(list_stack) < comment_list_depth:
-                in_html_comment = False
-            if raw_html_close is not None and len(list_stack) < raw_html_list_depth:
-                raw_html_close = None
-
-        if fence_char:
-            if not is_blank:
-                base_indent = list_stack[-1] if list_stack else 0
-                rel_indent = col_indent - base_indent
-                m_close = (
-                    re.match(rf"^({re.escape(fence_char)}{{{fence_len},}})[ \t]*$", stripped)
-                    if 0 <= rel_indent <= 3
-                    else None
-                )
-                if m_close and bq_depth == fence_bq:
-                    fence_char = ""
-                    fence_len = 0
-            out_lines.append(nl)
-            continue
-
-        if in_html_comment:
-            if "-->" in body_no_eol:
-                idx_end = body_no_eol.find("-->") + 3
-                out_lines.append(body_no_eol[idx_end:] + nl)
-                in_html_comment = False
+        # Step 1: Match open containers from outer to inner.
+        for container in containers:
+            rem = body_line[pos:]
+            if container.kind == "blockquote":
+                rem_stripped = rem.lstrip(" ")
+                lead = len(rem) - len(rem_stripped)
+                if lead <= 3 and rem_stripped.startswith(">"):
+                    pos += lead + 1
+                    if pos < len(body_line) and body_line[pos] == " ":
+                        pos += 1
+                    matched += 1
+                else:
+                    break
             else:
-                out_lines.append(nl)
+                rem_stripped = rem.lstrip(" ")
+                if rem_stripped == "":
+                    if not container.has_content and container.saw_blank:
+                        break
+                    container.saw_blank = True
+                    matched += 1
+                else:
+                    lead = len(rem) - len(rem_stripped)
+                    if lead >= container.content_indent:
+                        if not container.has_content and container.saw_blank:
+                            break
+                        pos += container.content_indent
+                        matched += 1
+                    else:
+                        break
+
+        rem = body_line[pos:]
+        rem_stripped = rem.lstrip(" ")
+        lead = len(rem) - len(rem_stripped)
+        is_blank = rem_stripped == ""
+
+        # Step 2: Lazy continuation or close unmatched containers.
+        if matched < len(containers):
+            if (
+                leaf == "paragraph"
+                and not is_blank
+                and not _can_interrupt_paragraph(lead, rem_stripped, exiting_container=True)
+            ):
+                append_paragraph_line(rem, nl)
+                continue
+            flush_block()
+            del containers[matched:]
+            leaf = None
+            fence_char = ""
+            fence_len = 0
+            raw_html_close = None
+
+        # Step 3: Continue open multi-line leaf blocks before peeling new containers.
+        if leaf == "fence":
+            if not is_blank and lead <= 3 and re.match(
+                rf"^({re.escape(fence_char)}{{{fence_len},}})[ \t]*$",
+                rem_stripped,
+            ):
+                leaf = None
+                fence_char = ""
+                fence_len = 0
+            flush_block()
+            blocks_out.append(nl)
             continue
 
-        if raw_html_close is not None:
-            if re.search(rf"</{raw_html_close}\s*>", body_no_eol, flags=re.IGNORECASE):
+        if leaf == "html_comment":
+            if "-->" in rem:
+                idx_end = rem.find("-->") + 3
+                current_block.append(rem[idx_end:] + nl)
+                leaf = None
+            else:
+                blocks_out.append(nl)
+            continue
+
+        if leaf == "raw_html":
+            m_close_raw = re.search(rf"</{raw_html_close}\s*>", rem, flags=re.IGNORECASE)
+            if m_close_raw:
+                after_raw = rem[m_close_raw.end() :]
                 raw_html_close = None
-            out_lines.append(nl)
+                leaf = None
+                flush_block()
+                media_tail = _extract_html_media_fragment(after_raw)
+                if media_tail:
+                    current_block.append(media_tail + nl)
+                else:
+                    blocks_out.append(nl)
+            else:
+                flush_block()
+                blocks_out.append(nl)
+            continue
+
+        if leaf == "html_block":
+            if is_blank:
+                leaf = None
+                flush_block()
+                blocks_out.append(nl)
+            elif re.match(r"^[ ]{0,3}\[[^\^\]]+\]:", rem):
+                # Do not let literal HTML-block text register as a Markdown reference def.
+                current_block.append("    " + rem + nl)
+            else:
+                current_block.append(rem + nl)
             continue
 
         if is_blank:
-            in_paragraph = False
-            in_html_block = False
-            out_lines.append(nl)
+            leaf = None
+            flush_block()
+            blocks_out.append(nl)
             continue
 
-        base_indent = list_stack[-1] if list_stack else 0
-        rel_indent = col_indent - base_indent
-
-        if in_indented_code:
-            if rel_indent >= 4:
-                out_lines.append(nl)
+        if leaf == "indented_code":
+            if lead >= 4:
+                flush_block()
+                blocks_out.append(nl)
                 continue
-            in_indented_code = False
+            leaf = None
 
-        # Peel CommonMark list markers on this line (supports nested lists & list-item fences)
+        if leaf == "ref_need_dest":
+            if lead <= 3:
+                if _REF_DEST_TITLE_RE.match(rem_stripped):
+                    current_block.append(rem + nl)
+                    leaf = None
+                    continue
+                if _REF_DEST_ONLY_RE.match(rem_stripped):
+                    current_block.append(rem + nl)
+                    leaf = "ref_need_title"
+                    continue
+            leaf = "paragraph"
+
+        if leaf == "ref_need_title":
+            if lead <= 3 and _REF_TITLE_ONLY_RE.match(rem_stripped):
+                current_block.append(rem + nl)
+                leaf = None
+                continue
+            leaf = None
+            flush_block()
+
+        # Peel new blockquotes and list markers from outer to inner.
         empty_list_line = False
-        while rel_indent <= 3 and not in_html_block:
+        while True:
+            rem = body_line[pos:]
+            rem_stripped = rem.lstrip(" ")
+            lead = len(rem) - len(rem_stripped)
+            if rem_stripped == "":
+                empty_list_line = True
+                break
+            if lead > 3:
+                break
+            if rem_stripped.startswith(">"):
+                flush_block()
+                leaf = None
+                if containers and containers[-1].kind == "list":
+                    containers[-1].has_content = True
+                pos += lead + 1
+                if pos < len(body_line) and body_line[pos] == " ":
+                    pos += 1
+                containers.append(_BlockContainer("blockquote"))
+                continue
             if re.match(
                 r"^(?:-[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$",
-                stripped.strip(),
+                rem_stripped.strip(),
             ):
                 break
-            m_list = re.match(r"^([-*+]|\d{1,9}[.)])(?:([ \t]+)(.*)|()())$", stripped)
+            m_list = re.match(r"^([-*+]|[0-9]{1,9}[.)])(?:([ \t]+)(.*)|()())$", rem_stripped)
             if not m_list:
                 break
             marker = m_list.group(1)
-            spaces = m_list.group(2)
-            rest = m_list.group(3)
-            # In CommonMark, an empty list item or ordered list != 1 cannot interrupt a paragraph
-            if in_paragraph and (
-                rest == "" or (marker[0].isdigit() and marker[:-1] != "1")
+            spaces = m_list.group(2) or ""
+            rest = m_list.group(3) if m_list.group(3) is not None else ""
+            if leaf == "paragraph" and (
+                rest == "" or ("0" <= marker[0] <= "9" and int(marker[:-1]) != 1)
             ):
                 break
+            flush_block()
+            leaf = None
+            if containers and containers[-1].kind == "list":
+                containers[-1].has_content = True
             marker_len = len(marker)
-            in_paragraph = False
-            in_indented_code = False
             if rest == "":
-                list_stack.append(col_indent + marker_len + 1)
+                pos += lead + marker_len
+                containers.append(
+                    _BlockContainer("list", content_indent=lead + marker_len + 1, has_content=False)
+                )
                 empty_list_line = True
                 break
             space_count = len(spaces)
-            if space_count >= 5:
-                content_base = col_indent + marker_len + 1
-                raw_after_col = col_indent + marker_len + space_count
-            else:
-                content_base = col_indent + marker_len + space_count
-                raw_after_col = content_base
-            list_stack.append(content_base)
-            base_indent = content_base
-            stripped = rest.lstrip(" ")
-            col_indent = raw_after_col + (len(rest) - len(stripped))
-            rel_indent = col_indent - base_indent
-            body_no_eol = (" " * col_indent) + stripped
+            step = marker_len + (1 if space_count >= 5 else space_count)
+            pos += lead + step
+            containers.append(
+                _BlockContainer("list", content_indent=lead + step, has_content=True)
+            )
 
         if empty_list_line:
-            out_lines.append(nl)
+            flush_block()
+            blocks_out.append(nl)
             continue
 
-        if rel_indent <= 3 and not in_html_block:
-            m_fence = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+        if containers and containers[-1].kind == "list":
+            containers[-1].has_content = True
+
+        rem = body_line[pos:]
+        rem_stripped = rem.lstrip(" ")
+        lead = len(rem) - len(rem_stripped)
+
+        if lead <= 3:
+            m_fence = re.match(r"^(`{3,}|~{3,})(.*)$", rem_stripped)
             if m_fence and ("`" not in m_fence.group(2) if m_fence.group(1)[0] == "`" else True):
+                flush_block()
                 fence_char = m_fence.group(1)[0]
                 fence_len = len(m_fence.group(1))
-                fence_bq = bq_depth
-                fence_list_depth = len(list_stack)
-                in_paragraph = False
-                in_html_block = False
-                out_lines.append(nl)
+                leaf = "fence"
+                blocks_out.append(nl)
                 continue
 
-        if rel_indent >= 4 and not in_paragraph and not in_html_block:
-            in_indented_code = True
-            out_lines.append(nl)
+        if lead >= 4 and leaf != "paragraph":
+            flush_block()
+            leaf = "indented_code"
+            blocks_out.append(nl)
             continue
 
-        if in_html_block:
-            out_lines.append(body_no_eol + nl)
-            continue
-
-        if rel_indent <= 3:
-            if stripped.startswith("<!--"):
-                in_paragraph = False
-                cleaned_line = re.sub(r"<!--.*?-->", "", body_no_eol)
+        if lead <= 3:
+            if rem_stripped.startswith("<!--"):
+                flush_block()
+                leaf = None
+                cleaned_line = re.sub(r"<!--.*?-->", "", rem)
                 if "<!--" in cleaned_line:
-                    in_html_comment = True
-                    comment_bq = bq_depth
-                    comment_list_depth = len(list_stack)
-                    out_lines.append(cleaned_line[: cleaned_line.find("<!--")] + nl)
+                    leaf = "html_comment"
+                    current_block.append(cleaned_line[: cleaned_line.find("<!--")] + nl)
                 else:
-                    out_lines.append(cleaned_line + nl)
+                    blocks_out.append(cleaned_line + nl)
                 continue
 
             m_raw = re.match(
                 r"^<(pre|script|style|textarea)(?:[\s>]|$)",
-                stripped,
+                rem_stripped,
                 flags=re.IGNORECASE,
             )
             if m_raw:
+                flush_block()
                 tag_nm = m_raw.group(1).lower()
-                in_paragraph = False
-                if not re.search(rf"</{tag_nm}\s*>", stripped, flags=re.IGNORECASE):
+                leaf = None
+                m_close_raw = re.search(rf"</{tag_nm}\s*>", rem, flags=re.IGNORECASE)
+                if not m_close_raw:
                     raw_html_close = tag_nm
-                    raw_html_bq = bq_depth
-                    raw_html_list_depth = len(list_stack)
-                out_lines.append(nl)
+                    leaf = "raw_html"
+                    blocks_out.append(nl)
+                else:
+                    after_raw = rem[m_close_raw.end() :]
+                    media_tail = _extract_html_media_fragment(after_raw)
+                    if media_tail:
+                        current_block.append(media_tail + nl)
+                    else:
+                        blocks_out.append(nl)
                 continue
 
-            if re.match(r"^</?[A-Za-z][A-Za-z0-9-]*(?:[\s/>]|$)|^<![A-Za-z]|^<\?", stripped):
-                in_html_block = True
-                in_paragraph = False
-                out_lines.append(body_no_eol + nl)
+            m_html_tag = re.match(r"^</?([A-Za-z][A-Za-z0-9-]*)(?:[\s/>]|$)", rem_stripped)
+            is_html_open = bool(
+                (
+                    m_html_tag
+                    and (
+                        leaf != "paragraph"
+                        or m_html_tag.group(1).lower() in _PARAGRAPH_INTERRUPT_HTML_TAGS
+                    )
+                )
+                or re.match(r"^<![A-Za-z]|^<\?", rem_stripped)
+            )
+            if is_html_open:
+                flush_block()
+                leaf = "html_block"
+                current_block.append(rem + nl)
                 continue
 
-            if re.match(r"^#{1,6}(?:[ \t]+|$)", stripped) or re.match(
+            if re.match(r"^#{1,6}(?:[ \t]+|$)", rem_stripped) or re.match(
                 r"^(?:-[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$",
-                stripped.strip(),
+                rem_stripped.strip(),
             ):
-                in_paragraph = False
-                out_lines.append(body_no_eol + nl)
+                flush_block()
+                leaf = None
+                blocks_out.append(rem + nl)
                 continue
 
-        in_paragraph = True
-        out_lines.append(body_no_eol + nl)
+            if leaf == "paragraph" and re.match(r"^(?:=+|-+)[ \t]*$", rem_stripped):
+                leaf = None
+                current_block.append(rem + nl)
+                flush_block()
+                continue
 
-    without_blocks = "".join(out_lines)
+        if leaf is None:
+            m_ref_head = _REF_DEF_HEAD_RE.match(rem)
+            if m_ref_head:
+                after_colon = m_ref_head.group(1).strip()
+                if after_colon == "":
+                    flush_block()
+                    leaf = "ref_need_dest"
+                    current_block.append(rem + nl)
+                    continue
+                if _REF_DEST_TITLE_RE.match(after_colon):
+                    flush_block()
+                    current_block.append(rem + nl)
+                    flush_block()
+                    continue
+                if _REF_DEST_ONLY_RE.match(after_colon):
+                    flush_block()
+                    leaf = "ref_need_title"
+                    current_block.append(rem + nl)
+                    continue
 
-    # Blank CommonMark inline code spans within each paragraph block before HTML parsing
-    blocks = re.split(r"(\r?\n[ \t]*\r?\n)", without_blocks)
+        if leaf != "paragraph":
+            flush_block()
+        append_paragraph_line(rem, nl)
+        leaf = "paragraph"
+
+    flush_block()
+
+    # Blank CommonMark inline code spans within each leaf block before HTML parsing
     cleaned_blocks = [
         re.sub(
             r"(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)",
             lambda m: re.sub(r"[^\r\n]", " ", m.group(0)),
             blk,
         )
-        for blk in blocks
+        for blk in blocks_out
     ]
     without_inline_code = "".join(cleaned_blocks)
     without_comments = re.sub(r"<!--[\s\S]*?-->", "", without_inline_code)
@@ -628,7 +873,12 @@ def inspect_readme(
     private_hosts_or_repos: list[str],
     allowed_public_shelves: list[str] | None = None,
 ) -> dict[str, Any]:
-    raw_text = readme_path.read_text(encoding="utf-8")
+    raw_text = (
+        _read_regular_file_bytes(readme_path)
+        .decode("utf-8")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+    )
     text = _strip_code_and_comments(raw_text)
     errors: list[str] = []
     warnings: list[str] = []
@@ -682,7 +932,11 @@ def inspect_readme(
         unquoted_url = urllib.parse.unquote(url)
         if url.startswith(("file://", "/Users/", "/home/")):
             errors.append(f"README references machine-local path: {url}")
-        gh_repo_slug, gh_surface, is_ephemeral = classify_github_asset_repo(url)
+        try:
+            gh_repo_slug, gh_surface, is_ephemeral = classify_github_asset_repo(url)
+        except ValueError:
+            errors.append(f"README image URL is not parseable: {url}")
+            continue
         if is_ephemeral:
             errors.append(f"README references expiring signed GitHub asset URL: {url}")
         if repo_visibility == "PUBLIC":
@@ -732,7 +986,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--banner", action="append", default=[], help="16:9 or wide README banner file")
     parser.add_argument("--social", action="append", default=[], help="1280x640 social preview file")
     parser.add_argument("--avatar", action="append", default=[], help="1:1 square avatar/badge file")
-    parser.add_argument("--gif", action="append", default=[], help="Animated README mascot GIF (<= 1 MiB, 64..800px)")
+    parser.add_argument("--gif", action="append", default=[], help="Animated README mascot GIF (< 1 MiB, 64..800px)")
     parser.add_argument("--mark", action="append", default=[], help="1:1 SVG/PNG mark file")
     parser.add_argument("--readme", type=Path, help="README.md or profile/README.md to audit")
     parser.add_argument(
@@ -757,11 +1011,67 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_regular_stat(path: Path) -> os.stat_result:
+    st = os.stat(path)
+    if stat.S_ISDIR(st.st_mode):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, f"Not a regular file: {path}")
+    return st
+
+
+def _read_path_snapshot(
+    path: Path,
+    cache: dict[Path, bytes | BaseException],
+    validated: dict[Path, tuple[Path, os.stat_result]] | None = None,
+    key_stats: dict[Path, tuple[int, int]] | None = None,
+) -> bytes:
+    """Read each resolved path once so repeated references share one snapshot."""
+    key = _resolve_regular_target(path)
+    spelling = path if path.is_absolute() else Path(os.path.join(os.getcwd(), path))
+    expected_stat: os.stat_result | None = None
+    if validated is not None:
+        if spelling not in validated:
+            expected_stat = _validate_regular_stat(path)
+            strict_target = _resolve_regular_target(path, strict=True)
+            if strict_target != key:
+                raise OSError(errno.ELOOP, f"Path resolution changed during read: {path}")
+            if key_stats is not None and key in key_stats:
+                if (expected_stat.st_dev, expected_stat.st_ino) != key_stats[key]:
+                    raise OSError(errno.ELOOP, f"Path target changed during read: {path}")
+            validated[spelling] = (key, expected_stat)
+        else:
+            prev_key, expected_stat = validated[spelling]
+            if prev_key != key:
+                raise OSError(errno.ELOOP, f"Path target changed during read: {path}")
+    else:
+        expected_stat = _validate_regular_stat(path)
+        strict_target = _resolve_regular_target(path, strict=True)
+        if strict_target != key:
+            raise OSError(errno.ELOOP, f"Path resolution changed during read: {path}")
+    if key not in cache:
+        try:
+            cache[key] = _read_regular_file_bytes(
+                path, resolved=key, expected_stat=expected_stat
+            )
+            if key_stats is not None and expected_stat is not None:
+                key_stats[key] = (expected_stat.st_dev, expected_stat.st_ino)
+        except OSError as exc:
+            cache[key] = exc
+    cached = cache[key]
+    if isinstance(cached, BaseException):
+        raise cached
+    return cached
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     assets: list[dict[str, Any]] = []
     errors: list[str] = []
     warnings: list[str] = []
+    snapshots: dict[Path, bytes | BaseException] = {}
+    validated_paths: dict[Path, tuple[Path, os.stat_result]] = {}
+    key_stats: dict[Path, tuple[int, int]] = {}
 
     for role, paths in (
         ("banner", args.banner),
@@ -772,15 +1082,20 @@ def main(argv: list[str] | None = None) -> int:
     ):
         for raw in paths:
             p = Path(raw)
-            if not p.is_file():
+            try:
+                data = _read_path_snapshot(p, snapshots, validated_paths, key_stats)
+            except (FileNotFoundError, IsADirectoryError):
                 errors.append(f"Missing {role} file: {p}")
                 continue
+            except OSError as exc:
+                errors.append(f"{role} ({p}): {exc}")
+                continue
             try:
-                info = inspect_image(p)
+                info = inspect_image(p, data)
                 info["role"] = role
                 assets.append(info)
                 errors.extend(check_role(info, role))
-                if role == "gif" and info["bytes"] > 524_288 and info["bytes"] <= GITHUB_ONE_MIB:
+                if role == "gif" and info["bytes"] > 524_288 and info["bytes"] < GITHUB_ONE_MIB:
                     warnings.append(
                         f"gif ({info['path']}) is {info['bytes']} bytes (> 512 KiB); target < 500 KB for fast README autoplay"
                     )
@@ -789,15 +1104,18 @@ def main(argv: list[str] | None = None) -> int:
 
     readme_report: dict[str, Any] | None = None
     if args.readme is not None:
-        if not args.readme.is_file():
-            errors.append(f"Missing README file: {args.readme}")
-        else:
+        try:
             readme_report = inspect_readme(
                 args.readme,
                 args.repo_visibility,
                 args.forbid_in_public,
                 args.allow_public_shelf,
             )
+        except (FileNotFoundError, IsADirectoryError):
+            errors.append(f"Missing README file: {args.readme}")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"README ({args.readme}): {exc}")
+        else:
             errors.extend(readme_report["errors"])
             warnings.extend(readme_report["warnings"])
 
