@@ -16,7 +16,7 @@ must not also bundle those servers.
 ## Portable maintenance and proof
 
 The stable portable skill IDs cover skill audits, observable behavior proof, CLI
-design, worktree setup, private transcript viewing, coordinator operation, portfolio
+design, worktree setup, portfolio
 maintenance and bounded issue/PR sweeps. They work without a private repository
 or service. [Portable skill boundaries](docs/portable-skills.md) explain optional
 repo-owned bindings and the local-only Python helpers.

@@ -1,0 +1,2 @@
+{"event":"scope-acknowledged","base_sha":"b81ce047a790b422389ff2fba1e197882f5fb0e0","mode":"assigned-public-source-only","installed_changes":false}
+{"event":"tests-pass","command":"python3 -m unittest discover -s tests -q","tests":258,"packaging":"all harness surfaces","runtime_rollout":false}
