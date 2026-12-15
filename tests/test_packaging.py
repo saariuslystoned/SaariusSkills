@@ -246,6 +246,12 @@ class PackagingTests(unittest.TestCase):
         scenarios = (
             sites_skill / "references" / "scenario-checks.md"
         ).read_text(encoding="utf-8")
+        verification = (
+            sites_skill / "references" / "verification.md"
+        ).read_text(encoding="utf-8")
+        content_ownership = (
+            sites_skill / "references" / "content-ownership.md"
+        ).read_text(encoding="utf-8")
         self.assertIn("playgroundDatabase", cf_hosting)
         self.assertIn("EmDashPreviewDB", cf_hosting)
         self.assertIn("56px", cf_hosting)
@@ -254,6 +260,12 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('exports["./native"].workerd', plugin_surfaces)
         self.assertIn("PLAYGROUND_LOCK=1", plugin_surfaces)
         self.assertIn("EmDashPreviewDB", scenarios)
+        self.assertIn("/_emdash/api/media", verification)
+        self.assertIn("catalog/public", verification)
+        self.assertIn("image.placeholder !== true", verification)
+        self.assertIn("verify:media-mapping", verification)
+        self.assertIn("fallbackSrc", content_ownership)
+        self.assertIn("verify:media-mapping", scenarios)
 
         deploy_main = (deploy_skill / "SKILL.md").read_text(encoding="utf-8")
         deploy_trouble = (

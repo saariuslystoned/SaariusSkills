@@ -96,8 +96,8 @@ Read only the references needed for the slice:
   menus, first setup, Access machine identities, troubleshooting, cutover,
   and migrated-domain links.
 - [Site verification](references/verification.md): feature map and crawl
-  contract, environment-specific expectations, the deploy gate, and credential
-  handling.
+  contract, Media Library and Commerce media mapping gate, environment-specific
+  expectations, the deploy gate, and credential handling.
 - [URLs and commerce](references/urls-and-commerce.md): EmDash URL constraints,
   SEO canonicals, product identity/data, feeds, policies, redirects, and
   channel compliance.

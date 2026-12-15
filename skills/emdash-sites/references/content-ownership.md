@@ -116,6 +116,12 @@ Keep alt text, dimensions and any required provenance checks with the media
 workflow; when imagery moves into the library, move those rules to a check on
 the library and the human upload rather than dropping them.
 
+Rendered `<img>` tags fed by static `public/` fallbacks (`fallbackSrc`) do not
+prove Media Library wiring. Keep `fallbackSrc` as a resilience fallback only,
+never a silent mask for an empty Media Library (`/_emdash/api/media` with
+`count = 0`); verify library population through the
+[media mapping gate](verification.md#media-library-and-commerce-media-mapping-gate).
+
 ## Commerce media reference model
 
 WooCommerce's documentation and source (the product images document, the v3
@@ -138,4 +144,7 @@ Apply the same shape on EmDash: product fields reference the Media Library
 presets through the image endpoint, API shapes with `src`, `srcset`, `sizes`
 and `alt`). A media extension adds import deduplication by source and hash,
 offload, regeneration or video on top of the library's API, never a second
-competing image store.
+competing image store. Published products returned by `catalog/public` must resolve to a real Media
+Library `image` (`image !== null && image.placeholder !== true`) rather than a
+placeholder or static `fallbackSrc` asset; enforce this through the
+[media mapping gate](verification.md#media-library-and-commerce-media-mapping-gate).
