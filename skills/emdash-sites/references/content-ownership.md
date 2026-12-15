@@ -106,7 +106,11 @@ Media Library for images editors need to change. Uploads go to the storage
 adapter (R2 on Cloudflare); store references in `image` fields, use
 `darkVariant` for paired images where supported, and serve them from
 `/_emdash/api/media/file/<key>` or the storage's configured public URL. Verify
-that serving path stays public through the selected auth boundary. Bootstrap
+that serving path stays anonymously reachable through the selected auth boundary
+(`HTTP 200` with `image/*` `Content-Type` using `redirect: "manual"` and no
+Access or admin cookies — a Cloudflare Access policy on `/_emdash/*` without a
+Bypass rule for `/_emdash/api/media/file/*` passes authenticated desktop checks
+while returning `302` to Access login for anonymous public shoppers). Bootstrap
 media explicitly in the seed so a clean install starts complete. Static
 repository assets remain appropriate for deliberately code-owned imagery;
 record that reason rather than leaving an apparently editable page with an
@@ -144,7 +148,7 @@ Apply the same shape on EmDash: product fields reference the Media Library
 presets through the image endpoint, API shapes with `src`, `srcset`, `sizes`
 and `alt`). A media extension adds import deduplication by source and hash,
 offload, regeneration or video on top of the library's API, never a second
-competing image store. Published products returned by `catalog/public` must resolve to a real Media
-Library `image` (`image !== null && image.placeholder !== true`) rather than a
-placeholder or static `fallbackSrc` asset; enforce this through the
-[media mapping gate](verification.md#media-library-and-commerce-media-mapping-gate).
+competing image store. Published products returned by `catalog/public` must
+resolve to a real Media Library `image` (`image !== null && image.placeholder !== true`)
+rather than a placeholder or static `fallbackSrc` asset; enforce this through
+the [media mapping gate](verification.md#media-library-and-commerce-media-mapping-gate).

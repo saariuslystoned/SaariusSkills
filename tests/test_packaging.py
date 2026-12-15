@@ -263,8 +263,12 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("/_emdash/api/media", verification)
         self.assertIn("catalog/public", verification)
         self.assertIn("image.placeholder !== true", verification)
+        self.assertIn("/_emdash/api/media/file/*", verification)
+        self.assertIn('redirect: "manual"', verification)
         self.assertIn("verify:media-mapping", verification)
         self.assertIn("fallbackSrc", content_ownership)
+        self.assertIn("/_emdash/api/media/file/*", content_ownership)
+        self.assertIn('redirect: "manual"', content_ownership)
         self.assertIn("verify:media-mapping", scenarios)
 
         deploy_main = (deploy_skill / "SKILL.md").read_text(encoding="utf-8")
