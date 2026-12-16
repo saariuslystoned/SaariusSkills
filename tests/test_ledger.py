@@ -861,6 +861,10 @@ class LedgerCliTests(unittest.TestCase):
                 ledger["last_activation"]["at"] = "<timestamp>"
                 ledger["current_focus"]["started_at"] = "<timestamp>"
                 ledger["current_focus"].pop("confirmed_at", None)
+                # Each fixture lives in a different temp directory; the durable
+                # worktree path is per-checkout state, not ledger semantics.
+                if isinstance(ledger.get("worktree"), dict):
+                    ledger["worktree"]["path"] = "<worktree>"
                 for decision in ledger["decisions"]:
                     decision["created_at"] = "<timestamp>"
                     decision["updated_at"] = "<timestamp>"
@@ -878,6 +882,9 @@ class LedgerCliTests(unittest.TestCase):
                 for event in events:
                     event.pop("event_id", None)
                     event.pop("at", None)
+                    data = event.get("data")
+                    if isinstance(data, dict) and "worktree" in data:
+                        data["worktree"] = "<worktree>"
                 return events
 
             self.assertEqual(event_semantics(first), event_semantics(second))

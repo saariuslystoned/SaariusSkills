@@ -48,8 +48,17 @@ platform is required.
 Pause when the user stops, the current session ends, context pressure threatens
 decision fidelity, another owner/harness must resume, or a gate blocks progress.
 Record the current focus, unresolved decisions, next safe action, blocker, and
-source-linked artifact refs needed to continue. A future clear natural request
-to continue, or an explicit `$grilltrack`, may resume from that durable state.
+source-linked artifact refs needed to continue, plus the worktree path, branch,
+PR ref, and base ref so the next session can bounce back without chat history.
+A future clear natural request to continue, or an explicit `$grilltrack`, may
+resume from that durable state. `pause` leaves the track `paused`; `close` is
+immutable and never substitutes for bounce-back.
+
+To resume, run `resume` in the worktree that owns the paused ledger. Its
+summary receipt names the track, recorded worktree/branch/PR ref/base ref, and
+next safe action, and reports whether the current worktree/branch matches the
+record. When the caller is elsewhere, record the actual location and do not
+start a second active ledger in the same checkout.
 
 ## Closeout
 

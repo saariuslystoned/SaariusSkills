@@ -5,15 +5,13 @@ description: Generate press-ready CMYK packaging and label dielines (PDF + PNG p
 
 # Smoky Label & Packaging Dieline Engine (`smoky-label-dieline`)
 
-Generate vendor-deliverable, press-ready CMYK vector PDF dielines and proof sheets for any product container—directly from user dimensions or container supplier specifications—without waiting on manual Illustrator prepress turnaround.
-
-Read [references/prepress-and-container-specs.md](references/prepress-and-container-specs.md) for container-to-label dimensional formulas (cylindrical gap/overlap wraps, recessed lids, tapered cones, pouches, folding cartons), FINAT/TLMI roll unwind directions (`#1`–`#4`), and commercial CMYK/TAC/barcode prepress rules.
+Generate CMYK vector PDFs and proofs from trim dimensions or supplier specifications. See [references/prepress-and-container-specs.md](references/prepress-and-container-specs.md) for sizing formulas, FINAT/TLMI roll unwind directions, and prepress rules.
 
 ---
 
 ## 1. Commercial Prepress Guarantees
 
-Every PDF produced by [`scripts/dieline_engine.py`](scripts/dieline_engine.py) enforces flexographic and digital label press invariants:
+[`scripts/dieline_engine.py`](scripts/dieline_engine.py) enforces these print requirements:
 
 1. **Exact `1:1` Point Geometry (`72.0 pt = 1.0000 in`)**:
    - Trim (`Diecut`), Safety (`-0.0625"` default), and Bleed (`+0.125"` default) lock mathematically to target specs, including concentric radial/arc normal offsets on `conical_wrap` sectors and rectilinear offsets on `tuck_box` carton nets.
@@ -32,13 +30,11 @@ Every PDF produced by [`scripts/dieline_engine.py`](scripts/dieline_engine.py) e
 
 ## 2. Supported Packaging & Container Shapes
 
-`DielinePanel` supports arbitrary packaging formats:
-
 - `circle` — Jar lids, tamper cap seals, bottom warning stickers (`width_in == height_in == diameter`).
-- `rect` / `rounded_rect` — Sharp-cornered rectangular labels (`rect`, `corner_radius_in = 0` default) and rotary die-cut rounded rectangles (`rounded_rect`, `0.0625"`–`0.1092"` corner radius default) for cylindrical jar wraps, Boston round tincture bottles (`1 oz` / `2 oz`), and mylar pouch front/back panels.
+- `rect` / `rounded_rect` — Jar wraps, bottles, and pouch panels. Default corner radii: `0` for `rect`, `0.0625"`–`0.1092"` for `rounded_rect`.
 - `oval` — Oval squeeze bottles, cosmetic tubes, apothecary medallions.
 - `conical_wrap` / `tapered_wrap` — Non-stretch conical tubes, cups, and tapered containers unfolded into exact concentric **annular sectors** (`inner_radius_in`, `outer_radius_in`, `sector_angle_deg`). Use `flat_trapezoid` only for flat-walled prism faces.
-- `tuck_box` — Complete **Reverse Tuck End (`RTE`)** folding carton nets with glue flap, four body panels (`[W, D, W, D]`), four dust flaps, opposite top/bottom closure panels + tuck tongues, interior flap-separation slits (`Spot: Die Line`), and vertical + horizontal score lines (`Spot: Fold Line`), keeping every barcode, QR code, and copy block strictly within a single flat panel between fold creases. Use `carton_sleeve` when an open 4-panel wraparound sleeve without end closures is intended.
+- `tuck_box` — Reverse Tuck End (`RTE`) nets with glue flap, four body panels, dust flaps, tuck closures, slits (`Die Line`), and scores (`Fold Line`). Keep each code and copy block between creases. Use `carton_sleeve` for open sleeves.
 
 ---
 
@@ -46,17 +42,17 @@ Every PDF produced by [`scripts/dieline_engine.py`](scripts/dieline_engine.py) e
 
 ### Step 1: Resolve or Compute Exact Dieline Dimensions
 
-If the user supplies raw container measurements (or a container vendor spec sheet) rather than finished label dimensions, run the zero-dependency stdlib calculator first:
+For container measurements rather than finished trim dimensions, run the stdlib calculator:
 
 ```bash
 python3 skills/smoky-label-dieline/scripts/dieline_engine.py \
   --calc-container '{"type":"cylinder","diameter_in":2.12,"straight_height_in":1.82,"lid_recess_in":2.56}'
 ```
 
-Validate or compute a retail UPC-A check digit and 95-module bit pattern before layout:
+Validate or compute a retail UPC-A check digit and 95-module bit pattern before layout. This dummy payload gives `012345678905` (check digit `5`); use the assigned GTIN for production:
 
 ```bash
-python3 skills/smoky-label-dieline/scripts/dieline_engine.py --encode-upca 85004341302
+python3 skills/smoky-label-dieline/scripts/dieline_engine.py --encode-upca 01234567890
 ```
 
 ### Step 2: Render Parametric Spec or Bespoke Multi-SKU Series
@@ -71,7 +67,15 @@ uv run --with reportlab,pikepdf,pymupdf,qrcode,pillow python3 \
   --preview-dir path/to/previews
 ```
 
-For bespoke multi-SKU packaging artwork (custom botanical geometry, mountain ridges, cryo facets, thermal contours):
+**Optional brand marks:** The bundled `assets/brand_vectors.json` is empty. Set `"brand": "Example"` for a text header. To use a custom mark, keep the JSON outside this repo, set `"brand_vector_key": "triangle"` in the spec, and pass `--brand-vectors path/to/brand_vectors.json` or set `"brand_vectors_path": "brand_vectors.json"` relative to the spec. The CLI path takes precedence. Use `meta.brand_vector_key` to select a separate proof footer mark. Missing or empty files and missing marks fall back to text.
+
+Example vector file (top-down coordinates; `l` takes two points, `c` takes four for a cubic curve):
+
+```json
+{"triangle":{"width":2,"height":1,"paths":[{"items":[["l",[0,1],[1,0]],["l",[1,0],[2,1]],["l",[2,1],[0,1]]]}]}}
+```
+
+For custom artwork:
 - Import `DielinePanel`, `SmokyDielineSheet`, `draw_vector_upca`, `draw_vector_qr`, `draw_arched_text`, `draw_tracked_text`, `draw_normalized_vector`, and `render_previews` from `scripts/dieline_engine.py`.
 - Draw CMYK vector artwork inside `artwork_fn(c, panels, brand_vecs)` clipped to `panel.make_path(c, +panel.bleed)`.
 - **Design Guardrail**: Never use cramped floating pill bubbles for potency or active-ingredient badges. Use architectural hairline-divided potency ledgers with exact matched totals between lid and wrap panels, and keep arched bottom lid copy optically centered (`top_arc=False`) inside its annular track.

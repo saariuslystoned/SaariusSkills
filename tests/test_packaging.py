@@ -21,9 +21,11 @@ DINKUSKIT_LIVE_TEST_SKILL = ROOT / "skills" / "dinkuskit-live-test"
 DINKUS_SWEEP_SKILL = ROOT / "skills" / "dinkus-sweep"
 HARNESS2_SKILL = ROOT / "skills" / "harness2"
 PERFORMANCE_SKILL = ROOT / "skills" / "smoky-performance"
+APP_DESIGN_SKILL = ROOT / "skills" / "smoky-app-design"
 CHARACTER_STUDIO_SKILL = ROOT / "skills" / "smoky-character-studio"
 GITHUB_DESIGN_SKILL = ROOT / "skills" / "smoky-github-design"
 LABEL_DIELINE_SKILL = ROOT / "skills" / "smoky-label-dieline"
+VIDEO_STUDIO_SKILL = ROOT / "skills" / "smoky-video-studio"
 AGY_SIDEBAR_SESSION_SKILL = ROOT / "skills" / "agy-sidebar-session"
 
 
@@ -245,6 +247,12 @@ class PackagingTests(unittest.TestCase):
         scenarios = (
             sites_skill / "references" / "scenario-checks.md"
         ).read_text(encoding="utf-8")
+        verification = (
+            sites_skill / "references" / "verification.md"
+        ).read_text(encoding="utf-8")
+        content_ownership = (
+            sites_skill / "references" / "content-ownership.md"
+        ).read_text(encoding="utf-8")
         self.assertIn("playgroundDatabase", cf_hosting)
         self.assertIn("EmDashPreviewDB", cf_hosting)
         self.assertIn("56px", cf_hosting)
@@ -253,6 +261,16 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('exports["./native"].workerd', plugin_surfaces)
         self.assertIn("PLAYGROUND_LOCK=1", plugin_surfaces)
         self.assertIn("EmDashPreviewDB", scenarios)
+        self.assertIn("/_emdash/api/media", verification)
+        self.assertIn("catalog/public", verification)
+        self.assertIn("image.placeholder !== true", verification)
+        self.assertIn("/_emdash/api/media/file/*", verification)
+        self.assertIn('redirect: "manual"', verification)
+        self.assertIn("verify:media-mapping", verification)
+        self.assertIn("fallbackSrc", content_ownership)
+        self.assertIn("/_emdash/api/media/file/*", content_ownership)
+        self.assertIn('redirect: "manual"', content_ownership)
+        self.assertIn("verify:media-mapping", scenarios)
 
         deploy_main = (deploy_skill / "SKILL.md").read_text(encoding="utf-8")
         deploy_trouble = (
@@ -522,6 +540,29 @@ exit "$1"
         self.assertIn("Do not cleanly close", contract)
         self.assertIn("Do not impose this requirement", contract)
 
+    def test_state_machine_verification_reference_is_packaged(self) -> None:
+        skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+        normalized_skill = " ".join(skill.split())
+        guide_path = SKILL / "references" / "state-machine-verification.md"
+        self.assertTrue(guide_path.is_file())
+        guide = guide_path.read_text(encoding="utf-8")
+
+        self.assertIn(
+            "[references/state-machine-verification.md](references/state-machine-verification.md)",
+            skill,
+        )
+        self.assertIn(
+            "Do not load the state-machine verification guide",
+            normalized_skill,
+        )
+        self.assertIn("Do not load this guide for visual", guide)
+        self.assertIn("Safety", guide)
+        self.assertIn("Liveness", guide)
+        self.assertIn("Keep TLA+ local at design-time", guide)
+        self.assertIn("fast-check", guide)
+        self.assertIn("Delete test bloat before adding volume", guide)
+        self.assertIn("scheduled full sweeps", guide)
+
     def test_font_system_grill_is_packaged(self) -> None:
         frontend = (
             SKILL / "references" / "grill-frontend" / "README.md"
@@ -569,10 +610,23 @@ exit "$1"
         source = (
             SKILL / "scripts" / "grilltrack_ledger.py"
         ).read_text(encoding="utf-8")
-        self.assertNotIn("import subprocess", source)
+        # subprocess is allowed only for read-only worktree/branch discovery
+        # (git worktree list --porcelain, branch --show-current, rev-parse).
+        # Delivery runners and mutating git operations remain forbidden.
+        self.assertIn("import subprocess", source)
         self.assertNotIn("os.system", source)
+        self.assertNotIn("shell=True", source)
         self.assertNotIn("git push", source)
         self.assertNotIn("gh pr", source)
+        for forbidden in (
+            "git commit",
+            "git add",
+            "git checkout",
+            "git switch",
+            "worktree add",
+            "worktree remove",
+        ):
+            self.assertNotIn(forbidden, source)
 
     def test_phone_proof_skill_is_packaged_and_bounded(self) -> None:
         skill = (PHONE_PROOF_SKILL / "SKILL.md").read_text(encoding="utf-8")
@@ -920,10 +974,14 @@ exit "$1"
         )
         self.assertIn("#FF00FF", skill)
         self.assertIn("sprite_version: 2", skill)
+        self.assertIn("4–5", skill)
+        self.assertIn("sanitize_final_cell", skill)
+        self.assertIn("canon_scale", skill)
         self.assertIn("1536×2288", contract)
         self.assertIn("Clank", contract)
         self.assertIn("Bobby Bones", contract)
         self.assertIn("Blaze", contract)
+        self.assertIn("Gen 4", contract)
         self.assertTrue(helper.is_file())
         self.assertTrue(helper.stat().st_mode & 0o111)
         spec_run = subprocess.run(
@@ -936,6 +994,34 @@ exit "$1"
         spec_payload = json.loads(spec_run.stdout)
         self.assertEqual(spec_payload["populated_frames"], 73)
         self.assertEqual(spec_payload["unused_cells"], 15)
+
+        try:
+            import numpy as np
+        except ImportError:
+            np = None
+        if np is not None:
+            import importlib.util
+
+            mod_spec = importlib.util.spec_from_file_location("compile_pet_atlas", helper)
+            assert mod_spec is not None and mod_spec.loader is not None
+            mod = importlib.util.module_from_spec(mod_spec)
+            mod_spec.loader.exec_module(mod)
+
+            cell = np.zeros((208, 192, 4), dtype=np.uint8)
+            cell[0, 50:70] = [255, 255, 255, 255]  # 1px outer border edge touch
+            cell[20:30, 20:30] = [200, 200, 200, 18]  # faint sub-threshold halo
+            cell[35:45, 35:45] = [255, 0, 255, 255]  # opaque #FF00FF chroma
+            cell[50:60, 50:60] = [240, 20, 235, 120]  # semi-transparent magenta fringe
+            cell[65:75, 65:75] = [12, 34, 56, 0]  # transparent RGB residue
+            cell[80:160, 60:132] = [40, 180, 220, 255]  # valid interior body block
+
+            cleaned = mod.sanitize_final_cell(cell, np)
+            stats = mod.analyze_cell(cleaned, np)
+            self.assertFalse(stats["empty"])
+            self.assertEqual(stats["transparent_rgb_residue_pixels"], 0)
+            self.assertEqual(stats["opaque_chroma_key_pixels"], 0)
+            self.assertEqual(stats["semi_transparent_fringe_pixels"], 0)
+            self.assertEqual(stats["edge_touch_pixels"], 0)
 
     def test_agy_sidebar_session_skill_is_packaged(self) -> None:
         skill = (AGY_SIDEBAR_SESSION_SKILL / "SKILL.md").read_text(encoding="utf-8")
@@ -971,6 +1057,18 @@ exit "$1"
         )
         self.assertEqual(help_run.returncode, 0, help_run.stderr)
         self.assertIn("export-md", help_run.stdout)
+        self.assertIn("--host", help_run.stdout)
+        self.assertIn("fleet", help_run.stdout)
+        new_help_run = subprocess.run(
+            [sys.executable, str(helper), "new", "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(new_help_run.returncode, 0, new_help_run.stderr)
+        self.assertIn("--swarm-tiered", new_help_run.stdout)
+        self.assertIn("--swarm-xhigh", new_help_run.stdout)
+        self.assertIn("--dry-run", new_help_run.stdout)
 
     def test_smoky_github_design_skill_is_packaged_and_verifies_assets(self) -> None:
         skill = (GITHUB_DESIGN_SKILL / "SKILL.md").read_text(encoding="utf-8")
@@ -998,10 +1096,13 @@ exit "$1"
         )
         self.assertIn("prefers-color-scheme", skill)
         self.assertIn("1280×640", skill)
+        self.assertIn("--gif", skill)
         self.assertIn("smoky-character-studio", skill)
         self.assertIn("openclaw/openclaw", anatomy)
         self.assertIn("morluto/rea", anatomy)
         self.assertIn("Character-Mark", recipes)
+        self.assertIn("Recipe 6", recipes)
+        self.assertIn("Recipe 7", recipes)
         self.assertTrue(helper.is_file())
         self.assertTrue(helper.stat().st_mode & 0o111)
 
@@ -1255,6 +1356,336 @@ exit "$1"
             )
             self.assertEqual(good_social_run.returncode, 0, good_social_run.stderr)
 
+            # Animated README mascot GIF validation (--gif)
+            good_gif = tmp_root / "mascot.gif"
+            good_gif.write_bytes(b"GIF89a" + struct.pack("<HH", 256, 256) + b"\x00\x00\x00;")
+            good_gif_run = subprocess.run(
+                [sys.executable, str(helper), "--gif", str(good_gif)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(good_gif_run.returncode, 0, good_gif_run.stderr)
+            good_gif_payload = json.loads(good_gif_run.stdout)
+            self.assertTrue(good_gif_payload["ok"])
+            self.assertEqual(good_gif_payload["assets"][0]["role"], "gif")
+            self.assertEqual(good_gif_payload["assets"][0]["width"], 256)
+            self.assertEqual(good_gif_payload["assets"][0]["height"], 256)
+
+            bad_gif_format = subprocess.run(
+                [sys.executable, str(helper), "--gif", str(good_social_png)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad_gif_format.returncode, 1)
+            self.assertIn("must be GIF format", bad_gif_format.stdout)
+
+            oversized_dim_gif = tmp_root / "big.gif"
+            oversized_dim_gif.write_bytes(b"GIF89a" + struct.pack("<HH", 1200, 1200) + b"\x00\x00\x00;")
+            bad_gif_dim = subprocess.run(
+                [sys.executable, str(helper), "--gif", str(oversized_dim_gif)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad_gif_dim.returncode, 1)
+            self.assertIn("64..800px", bad_gif_dim.stdout)
+
+    def test_smoky_video_studio_skill_is_packaged_and_verifies_exports(self) -> None:
+        import importlib.util
+        import re
+        import struct
+
+        skill = (VIDEO_STUDIO_SKILL / "SKILL.md").read_text(encoding="utf-8")
+        metadata = (VIDEO_STUDIO_SKILL / "agents" / "openai.yaml").read_text(
+            encoding="utf-8"
+        )
+        helper = VIDEO_STUDIO_SKILL / "scripts" / "verify_video_export.py"
+        cursor = json.loads(
+            (ROOT / ".cursor-plugin" / "plugin.json").read_text(encoding="utf-8")
+        )
+        self.assertLessEqual(len(skill.splitlines()), 500)
+        self.assertIn("name: smoky-video-studio\n", skill)
+        self.assertIn("$smoky-video-studio", metadata)
+        self.assertIn("allow_implicit_invocation: true", metadata)
+        self.assertIn("./skills/smoky-video-studio/", cursor["skills"])
+        self.assertEqual(
+            (VIDEO_STUDIO_SKILL / "LICENSE").read_bytes(),
+            (ROOT / "LICENSE").read_bytes(),
+        )
+        for catalog in ("README.md", "docs/portable-skills.md"):
+            self.assertIn("skills/smoky-video-studio/SKILL.md", (ROOT / catalog).read_text(encoding="utf-8"))
+
+        for ref_name in (
+            "platform-specs-and-framing.md",
+            "gemini-media-and-audio-craft.md",
+            "compositing-tracking-and-qa.md",
+        ):
+            self.assertTrue((VIDEO_STUDIO_SKILL / "references" / ref_name).is_file(), ref_name)
+
+        compositing_ref = (
+            VIDEO_STUDIO_SKILL / "references" / "compositing-tracking-and-qa.md"
+        ).read_text(encoding="utf-8")
+        audio_ref = (
+            VIDEO_STUDIO_SKILL / "references" / "gemini-media-and-audio-craft.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("wf-recorder", compositing_ref)
+        self.assertIn("wl-screenrec", compositing_ref)
+        self.assertIn("Kinetic Telemetry Callouts", compositing_ref)
+        self.assertIn("sidechaincompress", audio_ref)
+        self.assertIn("I=-14", audio_ref)
+
+        for doc in VIDEO_STUDIO_SKILL.rglob("*.md"):
+            text = doc.read_text(encoding="utf-8")
+            self.assertNotIn("/Users/", text, str(doc))
+            self.assertNotIn("/home/", text, str(doc))
+            for target in re.findall(r"\]\(([^)]+)\)", text):
+                if "://" not in target and not target.startswith("#"):
+                    self.assertTrue(
+                        (doc.parent / target.split("#")[0]).is_file(),
+                        f"{doc}: {target}",
+                    )
+
+        self.assertTrue(helper.is_file())
+        self.assertTrue(helper.stat().st_mode & 0o111)
+
+        spec_run = subprocess.run(
+            [sys.executable, str(helper), "spec"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(spec_run.returncode, 0, spec_run.stderr)
+        spec_payload = json.loads(spec_run.stdout)
+        self.assertEqual(spec_payload["schema"], "smoky-video-studio.spec.v1")
+        for preset in ("x-square", "x-portrait", "x-landscape", "reels-shorts", "youtube-hd", "web-hero", "demo-tall"):
+            self.assertIn(preset, spec_payload["presets"])
+
+        mod_spec = importlib.util.spec_from_file_location("verify_video_export", helper)
+        assert mod_spec is not None and mod_spec.loader is not None
+        mod = importlib.util.module_from_spec(mod_spec)
+        mod_spec.loader.exec_module(mod)
+
+        def box(box_type: bytes, payload: bytes) -> bytes:
+            return struct.pack(">I4s", 8 + len(payload), box_type) + payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            fast_mp4 = tmp_root / "fast.mp4"
+            fast_mp4.write_bytes(box(b"ftyp", b"isom\x00\x00\x02\x00") + box(b"moov", b"\x00" * 16) + box(b"mdat", b"\x00" * 32))
+            slow_mp4 = tmp_root / "slow.mp4"
+            slow_mp4.write_bytes(box(b"ftyp", b"isom\x00\x00\x02\x00") + box(b"mdat", b"\x00" * 32) + box(b"moov", b"\x00" * 16))
+
+            fast_atoms = mod.inspect_mp4_atoms(fast_mp4)
+            self.assertTrue(fast_atoms["is_mp4"])
+            self.assertTrue(fast_atoms["faststart"])
+            slow_atoms = mod.inspect_mp4_atoms(slow_mp4)
+            self.assertTrue(slow_atoms["is_mp4"])
+            self.assertFalse(slow_atoms["faststart"])
+
+        ok_errors, ok_warnings = mod.evaluate_preset_constraints(
+            "x-square",
+            width=1080,
+            height=1080,
+            duration_s=16.0,
+            size_bytes=8_000_000,
+            video_codec="h264",
+            pix_fmt="yuv420p",
+            has_audio=True,
+            audio_codec="aac",
+            sample_rate=48000,
+            faststart=True,
+        )
+        self.assertEqual(ok_errors, [])
+        self.assertEqual(ok_warnings, [])
+
+        bad_hero_errors, _ = mod.evaluate_preset_constraints(
+            "web-hero",
+            width=1920,
+            height=1080,
+            duration_s=8.0,
+            size_bytes=10_000_000,
+            video_codec="h264",
+            pix_fmt="yuv420p",
+            has_audio=True,
+            audio_codec="aac",
+            sample_rate=48000,
+            faststart=False,
+        )
+        self.assertTrue(any("muted video" in e for e in bad_hero_errors))
+        self.assertTrue(any("faststart" in e for e in bad_hero_errors))
+        self.assertTrue(any("exceeds web-hero limit" in e for e in bad_hero_errors))
+
+        good_cue_errs, cue_meta = mod.validate_cues_data(
+            [
+                {"kind": "sweep", "cut": 0.0, "depart": 0.15, "land": 0.90, "direction": 0.5},
+                {"kind": "drop", "cut": 8.0, "depart": 8.10, "land": 8.55, "direction": -0.4},
+            ],
+            duration_s=16.0,
+        )
+        self.assertEqual(good_cue_errs, [])
+        self.assertEqual(cue_meta["count"], 2)
+
+        bad_cue_errs, _ = mod.validate_cues_data(
+            [
+                {"kind": "menu", "cut": 2.0, "depart": 1.8, "land": 1.5, "direction": 1.8},
+            ],
+            duration_s=1.0,
+        )
+        self.assertGreaterEqual(len(bad_cue_errs), 3)
+
+        ebur = mod.parse_ebur128("    I:         -15.2 LUFS\n    LRA:         6.4 LU\n    Peak:       -1.6 dBFS\n")
+        self.assertEqual(ebur["integrated_lufs"], -15.2)
+        self.assertEqual(ebur["true_peak_dbfs"], -1.6)
+        self.assertEqual(ebur["lra_lu"], 6.4)
+
+    def test_smoky_app_design_skill_is_packaged_and_clean_room(self) -> None:
+        import re
+
+        skill = (APP_DESIGN_SKILL / "SKILL.md").read_text(encoding="utf-8")
+        metadata = (APP_DESIGN_SKILL / "agents" / "openai.yaml").read_text(
+            encoding="utf-8"
+        )
+        helper = APP_DESIGN_SKILL / "scripts" / "verify_app_design.py"
+        cursor = json.loads(
+            (ROOT / ".cursor-plugin" / "plugin.json").read_text(encoding="utf-8")
+        )
+        self.assertLess(len(skill.splitlines()), 180)
+        self.assertIn("name: smoky-app-design\n", skill)
+        self.assertIn("$smoky-app-design", metadata)
+        self.assertIn("allow_implicit_invocation: true", metadata)
+        self.assertEqual(cursor["skills"].count("./skills/smoky-app-design/"), 1)
+        for manifest in (".codex-plugin/plugin.json", ".claude-plugin/plugin.json"):
+            roots = json.loads((ROOT / manifest).read_text(encoding="utf-8"))["skills"]
+            discovered = [
+                p.name
+                for root in roots
+                for p in (ROOT / root).iterdir()
+                if p.is_dir() and (p / "SKILL.md").is_file()
+            ]
+            self.assertEqual(discovered.count("smoky-app-design"), 1, manifest)
+        self.assertEqual(
+            (APP_DESIGN_SKILL / "LICENSE").read_bytes(),
+            (ROOT / "LICENSE").read_bytes(),
+        )
+        for catalog in ("README.md", "docs/portable-skills.md"):
+            self.assertIn(
+                "skills/smoky-app-design/SKILL.md",
+                (ROOT / catalog).read_text(encoding="utf-8"),
+            )
+
+        for ref_name in (
+            "ecosystem-design-tokens.md",
+            "android-compose-and-foldable-patterns.md",
+            "anti-slop-audit-and-hud-craft.md",
+        ):
+            self.assertTrue((APP_DESIGN_SKILL / "references" / ref_name).is_file(), ref_name)
+
+        tokens_ref = (
+            APP_DESIGN_SKILL / "references" / "ecosystem-design-tokens.md"
+        ).read_text(encoding="utf-8")
+        compose_ref = (
+            APP_DESIGN_SKILL / "references" / "android-compose-and-foldable-patterns.md"
+        ).read_text(encoding="utf-8")
+        audit_ref = (
+            APP_DESIGN_SKILL / "references" / "anti-slop-audit-and-hud-craft.md"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("Obsidian Stone", tokens_ref)
+        self.assertIn("Warm Alabaster", tokens_ref)
+        self.assertIn("CIELCh", tokens_ref)
+        self.assertIn("light-dark(", tokens_ref)
+        self.assertIn("UiModeManager", compose_ref)
+        self.assertIn("600.dp", compose_ref)
+        self.assertIn("ANIMATOR_DURATION_SCALE", compose_ref)
+        self.assertIn("Arrangement.SpaceBetween", compose_ref)
+        self.assertIn("Two-Tier Telemetry HUD", audit_ref)
+        self.assertIn("Edge.NONE", audit_ref)
+
+        for doc in APP_DESIGN_SKILL.rglob("*"):
+            if not doc.is_file() or "__pycache__" in doc.parts or doc.suffix == ".pyc":
+                continue
+            text = doc.read_text(encoding="utf-8")
+            self.assertNotIn("/Users/", text, str(doc))
+            self.assertNotIn("/home/", text, str(doc))
+            if doc.suffix == ".md":
+                for target in re.findall(r"\]\(([^)]+)\)", text):
+                    if "://" not in target and not target.startswith("#"):
+                        self.assertTrue(
+                            (doc.parent / target.split("#")[0]).is_file(),
+                            f"{doc}: {target}",
+                        )
+
+        self.assertTrue(helper.is_file())
+        self.assertTrue(helper.stat().st_mode & 0o111)
+
+        help_run = subprocess.run(
+            [sys.executable, str(helper), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_run.returncode, 0, help_run.stderr)
+        self.assertIn("--design", help_run.stdout)
+        self.assertIn("--compose-dir", help_run.stdout)
+
+        spec_run = subprocess.run(
+            [sys.executable, str(helper), "--spec", "--pretty"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(spec_run.returncode, 0, spec_run.stderr)
+        spec_payload = json.loads(spec_run.stdout)
+        self.assertEqual(spec_payload["schema"], "smoky-app-design.spec.v1")
+        self.assertEqual(
+            spec_payload["palettes"]["dark_obsidian_stone"]["background"], "#0E0F12"
+        )
+        self.assertEqual(
+            spec_payload["palettes"]["light_warm_alabaster"]["background"], "#F7F7F5"
+        )
+
+    def test_dieline_external_brand_vectors_and_text_fallback(self) -> None:
+        import importlib.util
+        from unittest.mock import Mock, patch
+
+        helper = LABEL_DIELINE_SKILL / "scripts" / "dieline_engine.py"
+        module = importlib.util.spec_from_file_location("dieline_engine", helper)
+        assert module and module.loader
+        mod = importlib.util.module_from_spec(module)
+        module.loader.exec_module(mod)
+
+        panel = mod.DielinePanel("label", "rect", cx=200, cy=200, width_in=3, height_in=3)
+        spec = {"brand": "Example", "brand_vector_key": "triangle", "product_name": "TEA"}
+        triangle = {"width": 2, "height": 1, "paths": [{"items": [
+            ["l", [0, 1], [1, 0]], ["l", [1, 0], [2, 1]], ["l", [2, 1], [0, 1]],
+        ]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "brand_vectors.json"
+            self.assertEqual(mod.load_brand_vectors(path), {})
+            path.write_text("", encoding="utf-8")
+            self.assertEqual(mod.load_brand_vectors(path), {})
+            path.write_text(json.dumps({"triangle": triangle}), encoding="utf-8")
+            custom = mod.load_brand_vectors(path)
+
+        self.assertIsNone(mod.select_brand_vector({"brand": "triangle"}, custom))
+        self.assertIsNone(mod.select_brand_vector(spec, {"triangle": {"paths": []}}))
+        with (
+            patch.object(mod, "PCMYKColor"),
+            patch.object(mod, "draw_tracked_text") as text,
+            patch.object(mod, "draw_normalized_vector", wraps=mod.draw_normalized_vector) as vector,
+        ):
+            render = mod.build_generic_spec_artwork(spec)
+            render(Mock(), [panel], mod.load_brand_vectors())
+            vector.assert_not_called()
+            self.assertIn("EXAMPLE", [call.args[1] for call in text.call_args_list])
+            text.reset_mock()
+            render(Mock(), [panel], custom)
+            vector.assert_called_once()
+            self.assertEqual(vector.call_args.args[1], triangle)
+            self.assertNotIn("EXAMPLE", [call.args[1] for call in text.call_args_list])
+
     def test_smoky_label_dieline_skill_is_packaged_and_verifies_prepress_contracts(self) -> None:
         import math
         import re
@@ -1303,8 +1734,7 @@ exit "$1"
         self.assertNotIn("/home/", helper.read_text(encoding="utf-8"))
         self.assertIn("Die Line", skill)
         self.assertIn("TAC", prepress_ref)
-        self.assertIn("smoky_co", brand_vecs)
-        self.assertIn("smcbd", brand_vecs)
+        self.assertEqual(brand_vecs, {})
         self.assertTrue(helper.is_file())
         self.assertTrue(helper.stat().st_mode & 0o111)
 
@@ -1417,18 +1847,18 @@ exit "$1"
 
         # 3. UPC-A Modulo-10 encoder & bad check-digit rejection
         upc_ok = subprocess.run(
-            [sys.executable, str(helper), "--encode-upca", "85004341302"],
+            [sys.executable, str(helper), "--encode-upca", "01234567890"],
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(upc_ok.returncode, 0, upc_ok.stderr)
         upc_data = json.loads(upc_ok.stdout)
-        self.assertEqual(upc_data["upc12"], "850043413028")
+        self.assertEqual(upc_data["upc12"], "012345678905")
         self.assertEqual(upc_data["modules"], 95)
 
         upc_bad = subprocess.run(
-            [sys.executable, str(helper), "--encode-upca", "850043413029"],
+            [sys.executable, str(helper), "--encode-upca", "012345678906"],
             capture_output=True,
             text=True,
             check=False,
@@ -1453,7 +1883,7 @@ exit "$1"
             # 104pt width (X=0.01278") requires >= 0.885" (63.7pt) bars, so 62pt outer box is truncated and rejected!
             mod.validate_upca_box(104.0, 62.0, bg_pad=2.0)
         wide_upc_panel = mod.DielinePanel("wide_upc", "rect", cx=400.0, cy=300.0, width_in=7.5, height_in=3.0)
-        wide_upc_plan = mod.plan_panel_artwork_layout(wide_upc_panel, {"product_name": "WIDE WRAP", "upc": "850043413028"})
+        wide_upc_plan = mod.plan_panel_artwork_layout(wide_upc_panel, {"product_name": "WIDE WRAP", "upc": "012345678905"})
         w_ux, w_uy, w_uw, w_uh = wide_upc_plan["upc_rect"]
         wide_upc_metrics = mod.validate_upca_box(w_uw, w_uh, bg_pad=2.0)
         self.assertGreaterEqual(wide_upc_metrics["short_bar_h_pt"], wide_upc_metrics["mod_w_pt"] * mod.GS1_UPCA_BAR_HEIGHT_MODULES - 1e-6)
@@ -1540,7 +1970,7 @@ exit "$1"
             carton_dp,
             {
                 "product_name": "RELIEF TINCTURE",
-                "upc": "850043413028",
+                "upc": "012345678905",
                 "qr_url": "https://example.com/coa",
             },
         )
@@ -1574,10 +2004,11 @@ exit "$1"
         rect_3x3 = mod.DielinePanel("rect_3x3", "rect", cx=200.0, cy=200.0, width_in=3.0, height_in=3.0)
         rect_3x3_plan = mod.plan_panel_artwork_layout(
             rect_3x3,
-            {"brand": "SMOKY MOUNTAIN CBD", "product_name": "BALM", "qr_url": "https://example.com/coa"},
+            {"brand": "EXAMPLE", "product_name": "BALM", "qr_url": "https://example.com/coa"},
+            has_brand_vec=True,
         )
         self.assertIsNone(rect_3x3_plan["qr_zone"]["vec_box"])
-        self.assertIsNotNone(rect_3x3_plan["hero"]["brand_header"])
+        self.assertEqual(rect_3x3_plan["hero"]["brand_header"]["kind"], "vector")
 
         # Open sleeve with wide glue_flap_in > 0.85" excludes the leading glue flap from printable faces
         wide_sleeve_calc = mod.calculate_container_dieline(
@@ -1621,7 +2052,7 @@ exit "$1"
                     "product_name": "MINI BALM",
                     "directions": "Apply liberally to clean dry skin up to four times daily.",
                     "ingredients": "Octyldodecanol, Squalane, Menthol, Camphor, Hemp Extract.",
-                    "upc": "850043413028",
+                    "upc": "012345678905",
                 },
             )
         tall_rect = mod.DielinePanel("tall", "rounded_rect", cx=300.0, cy=200.0, width_in=6.43, height_in=1.69)

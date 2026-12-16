@@ -14,10 +14,21 @@ class PickerError(RuntimeError):
     pass
 
 
-def nonempty(value: Any, label: str) -> str:
+def nonempty(value: Any, label: str, *, identity: bool = False) -> str:
     if not isinstance(value, str) or not value.strip():
         raise PickerError(f"{label} must be a non-empty string")
-    return value.strip()
+    if identity and value != value.strip():
+        raise PickerError(f"{label} must not have surrounding whitespace")
+    return value if identity else value.strip()
+
+
+def _reject_duplicate_keys(pairs: list[tuple[Any, Any]]) -> dict[Any, Any]:
+    parsed: dict[Any, Any] = {}
+    for key, value in pairs:
+        if key in parsed:
+            raise PickerError(f"duplicate JSON key: {key}")
+        parsed[key] = value
+    return parsed
 
 
 def validate(manifest: Any) -> None:
@@ -25,9 +36,9 @@ def validate(manifest: Any) -> None:
         raise PickerError("manifest must be a JSON object")
     if manifest.get("schema_version") != "grilltrack-picker/v0.1":
         raise PickerError("schema_version must be grilltrack-picker/v0.1")
-    nonempty(manifest.get("round_id"), "round_id")
+    nonempty(manifest.get("round_id"), "round_id", identity=True)
     nonempty(manifest.get("canvas_ref"), "canvas_ref")
-    active_slot = nonempty(manifest.get("active_slot"), "active_slot")
+    active_slot = nonempty(manifest.get("active_slot"), "active_slot", identity=True)
 
     candidates = manifest.get("candidates")
     if not isinstance(candidates, list) or len(candidates) != 5:
@@ -36,7 +47,9 @@ def validate(manifest: Any) -> None:
     for index, candidate in enumerate(candidates, start=1):
         if not isinstance(candidate, dict):
             raise PickerError(f"candidate {index} must be an object")
-        candidate_ids.append(nonempty(candidate.get("id"), f"candidate {index}.id"))
+        candidate_ids.append(
+            nonempty(candidate.get("id"), f"candidate {index}.id", identity=True)
+        )
         nonempty(candidate.get("label"), f"candidate {index}.label")
         nonempty(candidate.get("delta_ref"), f"candidate {index}.delta_ref")
         if candidate.get("recommended") not in {None, False}:
@@ -52,7 +65,7 @@ def validate(manifest: Any) -> None:
     for index, slot in enumerate(slots, start=1):
         if not isinstance(slot, dict):
             raise PickerError(f"slot {index} must be an object")
-        slot_id = nonempty(slot.get("id"), f"slot {index}.id")
+        slot_id = nonempty(slot.get("id"), f"slot {index}.id", identity=True)
         slot_ids.append(slot_id)
         status = slot.get("status")
         if status not in {"locked", "unresolved"}:
@@ -82,7 +95,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     path = Path(args.manifest)
     try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+        )
         validate(manifest)
     except (OSError, json.JSONDecodeError, PickerError) as exc:
         print(f"error: {exc}", file=sys.stderr)

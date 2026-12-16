@@ -39,6 +39,34 @@ For the affected surface, check:
   for about a minute. Check a cache-busted URL first, and fail the plain URL
   only if it is still stale after a few retries.
 
+## Media Library and Commerce media mapping gate
+
+Rendered `<img>` tags on a storefront do not prove Media Library or Commerce
+media wiring when components silently fall back to static `public/` assets
+(such as `fallbackSrc`). Before claiming an editable site or storefront is wired
+to EmDash CMS, verify all three:
+
+1. **Populated Media Library:** `/_emdash/api/media` is populated (`count > 0`)
+   for editor-owned imagery (hero, banners, product photos) rather than an empty
+   library masked by static repository files.
+2. **Real Commerce product media:** Every published Commerce product in the
+   public catalog (`catalog/public`) carries a real Media Library `image`
+   (`image !== null && image.placeholder !== true`), not `null` or a
+   placeholder entry.
+3. **Anonymous public image delivery:** Served media URLs
+   (`/_emdash/api/media/file/*` or the configured public R2 URL) return
+   `HTTP 200` with an `image/*` `Content-Type` when fetched anonymously
+   (`redirect: "manual"`, no Access or admin cookies). A Cloudflare Access
+   policy on `/_emdash/*` without a Bypass rule for `/_emdash/api/media/file/*`
+   passes authenticated desktop checks while breaking every hero and product
+   image (`302` redirect to Access login) for anonymous public shoppers.
+
+Pair `bin/verify-site` with a repeatable CI and verification guard (for example
+`verify:media-mapping` running static checks plus `--base <url>` live checks)
+so `media = 0`, placeholder product images, Access-gated `302` media URLs, or
+unintended `fallbackSrc` masking fail loudly instead of passing with static
+fallbacks.
+
 ## Deploy gate
 
 Run the local check before pushing, the preview check before requesting a

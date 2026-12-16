@@ -24,7 +24,12 @@ plan ID. Embedded prior lineage remains usable without duplicate top-level roots
 Missing or changed inherited artifacts and unrelated retained joins fail closed.
 In both modes, shared historical archives must remain byte-identical where
 applicable. This does not implement cross-repository orchestration or
-concurrent live writers (related issues #90 and #101).
+concurrent live writers (related issue #101). Concurrent GrillTrack cycles
+across separate isolated worktrees/branches (#90) are handled by the ledger's
+per-worktree `worktree`/`claimed_files` projection, the `pause`/`resume`
+bounce-back, and the `status` same-file overlap guard — see
+[ledger.md](ledger.md). `reconcile` joins completed forks into one composed
+track; it is not the per-session concurrency primitive.
 
 Operate in an isolated integration checkout with one owner. Fetch and reread
 the final source heads after author repairs. Earlier rehearsal pins are fixture

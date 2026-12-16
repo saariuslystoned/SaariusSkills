@@ -631,13 +631,27 @@ def calculate_container_dieline(container: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Vector Asset Loader (Smoky Co. Cloud Mark & Smoky Mountain CBD Mark)
+# Optional normalized vector assets
 # ---------------------------------------------------------------------------
 def load_brand_vectors(override_path: Path | None = None) -> dict[str, Any]:
     asset_path = override_path or (Path(__file__).resolve().parent.parent / "assets" / "brand_vectors.json")
-    if asset_path.exists():
-        return json.loads(asset_path.read_text(encoding="utf-8"))
-    return {}
+    if not asset_path.is_file():
+        return {}
+    vectors = json.loads(asset_path.read_text(encoding="utf-8").strip() or "{}")
+    if not isinstance(vectors, dict):
+        raise ValueError("Brand vectors must be a JSON object keyed by mark name")
+    return vectors
+
+
+def select_brand_vector(spec: dict[str, Any], vectors: dict[str, Any]) -> dict[str, Any] | None:
+    """Only use an explicitly selected mark; never infer one from brand text."""
+    key = spec.get("brand_vector_key", spec.get("logo_key"))
+    if not isinstance(key, str) or not key.strip():
+        return None
+    vector = vectors.get(key.strip())
+    if not vector or not vector.get("paths"):
+        return None
+    return vector
 
 
 def draw_normalized_vector(
@@ -1273,7 +1287,7 @@ class DielinePanel:
 
 
 # ---------------------------------------------------------------------------
-# Press Sheet / Smoky Co. Master Dieline Template Builder
+# Press Sheet / Master Dieline Template Builder
 # ---------------------------------------------------------------------------
 class SmokyDielineSheet:
     """
@@ -1334,7 +1348,7 @@ class SmokyDielineSheet:
 
         self.c = canvas.Canvas(str(self.out_pdf), pagesize=(self.page_w, self.page_h))
         self.c.setTitle(self.title)
-        self.c.setAuthor(str(self.meta.get("company", "Smoky Product Company — Automated Dieline Engine")))
+        self.c.setAuthor(str(self.meta.get("company", "Packaging Dieline Engine")))
         self.c.setSubject("CMYK Press-Ready Label & Packaging Dieline")
 
     def begin_layer(self, tag: str) -> None:
@@ -1448,7 +1462,7 @@ class SmokyDielineSheet:
         # 5. Die Template Layer (Branded Proof Banner + Unwind Chart + Specs + Legend)
         self.begin_layer("LayerDieTemplate")
         self._draw_unwind_chart()
-        self._draw_smoky_footer_banner()
+        self._draw_footer_banner()
         self.end_layer()
 
     def _draw_unwind_chart(self) -> None:
@@ -1556,7 +1570,7 @@ class SmokyDielineSheet:
         c.line(x0 + 18, y0 + 8, x0 + w - 18, y0 + 8)
         c.restoreState()
 
-    def _draw_smoky_footer_banner(self) -> None:
+    def _draw_footer_banner(self) -> None:
         c = self.c
         bar_h = 138.6
         y0 = 0.7
@@ -1608,19 +1622,20 @@ class SmokyDielineSheet:
         # 3. Center Branded Production Panel
         brand_w = col_brand_end - col_desc_end
         self._draw_smoke_clouds(col_desc_end, y0, brand_w, bar_h)
-        smoky_vec = self.brand_vecs.get("smoky_co")
+        footer_vec = select_brand_vector(self.meta, self.brand_vecs)
         bcx = col_desc_end + brand_w / 2.0
-        company_title = str(self.meta.get("company_header", "SMOKY PRODUCT COMPANY"))
-        origin_line = str(self.meta.get("origin_line", "ORIGIN:   MURPHY, NORTH CAROLINA  •  SMOKYPRODUCT.CO"))
-        if smoky_vec:
+        company_title = str(self.meta.get("company_header", "PACKAGING PROOF"))
+        origin_line = str(self.meta.get("origin_line", ""))
+        if footer_vec:
             draw_normalized_vector(
                 c,
-                smoky_vec,
+                footer_vec,
                 cx=bcx - 165.0,
                 cy=y0 + bar_h / 2.0 + 1.5,
                 target_w=108.0,
                 text_color=CMYK_WHITE,
                 smoke_color=PCMYKColor(25, 18, 16, 45),
+                max_h=bar_h - 8.0,
             )
             rx = bcx - 92.0
             draw_tracked_text(
@@ -1733,7 +1748,7 @@ class SmokyDielineSheet:
             is_artwork = human_name == "Artwork"
             usage_dict = pikepdf.Dictionary(
                 CreatorInfo=pikepdf.Dictionary(
-                    Creator="Smoky Co. Dieline Engine",
+                    Creator="Packaging Dieline Engine",
                     Subtype=pikepdf.Name.Artwork if is_artwork else pikepdf.Name.Technical,
                 ),
                 View=pikepdf.Dictionary(ViewState=pikepdf.Name.ON),
@@ -1755,7 +1770,7 @@ class SmokyDielineSheet:
         pdf.Root["/OCProperties"] = pikepdf.Dictionary(
             OCGs=ocg_list,
             D=pikepdf.Dictionary(
-                Name="Smoky Co. Press Layers",
+                Name="Press Layers",
                 BaseState=pikepdf.Name.ON,
                 ON=ocg_list,
                 Order=ocg_list,
@@ -3287,17 +3302,6 @@ def _resolve_spec_disclaimer(spec: dict[str, Any]) -> str:
     return ""
 
 
-def _should_use_smcbd_vector(spec: dict[str, Any], has_smcbd_vec: bool) -> bool:
-    """Uses the Smoky Mountain CBD vector mark only when `'logo_key': 'smcbd'` or brand is `'SMOKY MOUNTAIN CBD'`."""
-    if not has_smcbd_vec:
-        return False
-    logo_key = spec.get("logo_key")
-    if logo_key is not None:
-        return str(logo_key).strip().lower() == "smcbd"
-    brand = str(spec.get("brand", "SMOKY PRODUCT CO.")).strip().upper()
-    return brand == "SMOKY MOUNTAIN CBD"
-
-
 def _plan_qr_fda_zone(
     panel_id: str,
     x0: float,
@@ -3305,7 +3309,7 @@ def _plan_qr_fda_zone(
     w: float,
     h: float,
     fda_text: str,
-    has_smcbd_vec: bool,
+    has_brand_vec: bool,
     has_qr: bool = True,
     brand: str = "",
 ) -> dict[str, Any]:
@@ -3314,7 +3318,7 @@ def _plan_qr_fda_zone(
         vec_box: tuple[float, float, float, float] | None = None
         brand_line: dict[str, Any] | None = None
         fda_avail_h = h
-        if has_smcbd_vec and h >= 22.0:
+        if has_brand_vec and h >= 22.0:
             vh = min(28.0, h * (0.34 if fda_text.strip() else 0.65))
             vy = (y0 + h - vh) if fda_text.strip() else (y0 + (h - vh) / 2.0)
             vec_box = (x0, vy, w, vh)
@@ -3383,7 +3387,7 @@ def _plan_qr_fda_zone(
             )
             rem_w = w - qr_sz - 4.0
             qr_y = (y0 + h - qr_sz) if fda_text.strip() else (y0 + (h - qr_sz) / 2.0)
-            if has_smcbd_vec and rem_w >= 24.0:
+            if has_brand_vec and rem_w >= 24.0:
                 qr_x = x0
                 vec_box = (x0 + qr_sz + 4.0, qr_y, rem_w, qr_sz)
             else:
@@ -3438,7 +3442,7 @@ def _plan_hero_zone(
     subtitle: str,
     cannabinoids: list[dict[str, str]],
     net_wt: str,
-    has_smcbd_vec: bool,
+    has_brand_vec: bool,
     show_brand_header: bool = False,
 ) -> dict[str, Any]:
     if w < 44.0 or h < 34.0:
@@ -3485,8 +3489,8 @@ def _plan_hero_zone(
         )
 
     brand_header: dict[str, Any] | None = None
-    if show_brand_header and (has_smcbd_vec or brand.strip()):
-        if has_smcbd_vec and rem_h >= 42.0:
+    if show_brand_header and (has_brand_vec or brand.strip()):
+        if has_brand_vec and rem_h >= 42.0:
             bh_alloc = min(32.0, rem_h * 0.28)
             brand_header = {
                 "kind": "vector",
@@ -3732,7 +3736,7 @@ def plan_panel_artwork_layout(
     p: DielinePanel,
     spec: dict[str, Any],
     is_auxiliary_cap: bool = False,
-    has_smcbd_vec: bool = True,
+    has_brand_vec: bool = False,
 ) -> dict[str, Any]:
     """
     Computes and validates complete, zero-truncation artwork layout coordinates for a single `DielinePanel`.
@@ -3744,7 +3748,7 @@ def plan_panel_artwork_layout(
       - Every word of directions, ingredients, disclaimer, and product identity fits without silent line drops.
     """
     validate_palette_cmyk(spec.get("palette_cmyk"))
-    brand = str(spec.get("brand", "SMOKY PRODUCT CO."))
+    brand = str(spec.get("brand", "BRAND"))
     product_name = str(spec.get("product_name", "PACKAGED PRODUCT"))
     subtitle = str(spec.get("subtitle", ""))
     net_wt = str(spec.get("net_wt", ""))
@@ -3754,7 +3758,6 @@ def plan_panel_artwork_layout(
     upc = _resolve_spec_upc(spec)
     qr_url = _resolve_spec_qr_url(spec)
     has_qr = bool(qr_url)
-    use_smcbd_vec = _should_use_smcbd_vector(spec, has_smcbd_vec)
     allow_upc_trunc = bool(spec.get("allow_non_retail_upc_truncation", False))
     fda_text = _resolve_spec_disclaimer(spec)
     min_gs1_w = inch(GS1_UPCA_MIN_WIDTH_IN) + 0.5
@@ -3805,12 +3808,11 @@ def plan_panel_artwork_layout(
         chord_brand = 2.0 * math.sqrt(max(4.0, (r_safe - 4.0) ** 2 - (brand_y - p.cy) ** 2))
         brand_line = (
             None
-            if use_smcbd_vec
+            if has_brand_vec
             else fit_tracked_line(brand, "AvenirCond-Heavy", 10.0 * sc, 3.8, chord_brand * 0.90, 0.8 * sc, p.panel_id, "lid brand")
         )
         return {
             "mode": "circle_cap",
-            "use_smcbd_vec": use_smcbd_vec,
             "ring_r": ring_r,
             "sc": sc,
             "arch_sub": arch_sub,
@@ -3867,7 +3869,6 @@ def plan_panel_artwork_layout(
         if not has_left_content and not has_right_content:
             return {
                 "mode": "conical",
-                "use_smcbd_vec": use_smcbd_vec,
                 "y_apex": y_apex,
                 "r_mid": r_mid,
                 "top_mode": top_mode,
@@ -3905,7 +3906,7 @@ def plan_panel_artwork_layout(
                         ww,
                         wh,
                         fda_text,
-                        use_smcbd_vec,
+                        has_brand_vec,
                         has_qr=has_qr,
                         brand="",
                     )
@@ -3922,7 +3923,6 @@ def plan_panel_artwork_layout(
                 best_wing = (ww, wh)
                 return {
                     "mode": "conical",
-                    "use_smcbd_vec": use_smcbd_vec,
                     "y_apex": y_apex,
                     "r_mid": r_mid,
                     "top_mode": top_mode,
@@ -3992,19 +3992,18 @@ def plan_panel_artwork_layout(
                 fx, fy, fw, fh = _safe_box(fda_face)
 
                 hero_plan = _plan_hero_zone(
-                    p.panel_id, hx, hy, hw, hh, brand, product_name, subtitle, cannabinoids, net_wt, use_smcbd_vec, show_brand_header=True
+                    p.panel_id, hx, hy, hw, hh, brand, product_name, subtitle, cannabinoids, net_wt, has_brand_vec, show_brand_header=True
                 )
                 upc_plan = _plan_directions_upc_zone(
                     p.panel_id, ux, uy, uw, uh, directions, ingredients, str(upc) if upc else None, allow_upc_trunc
                 )
-                qr_plan = _plan_qr_fda_zone(p.panel_id, qx, qy, qw, qh, "", use_smcbd_vec, has_qr=has_qr, brand=brand)
+                qr_plan = _plan_qr_fda_zone(p.panel_id, qx, qy, qw, qh, "", has_brand_vec, has_qr=has_qr, brand=brand)
                 fda_only = layout_wrapped_lines(
                     fda_text, "AvenirCond-Reg", max_fs=4.8, min_fs=3.6, max_w=fw, max_h=fh, line_gap=1.15, panel_id=p.panel_id, block_name="disclaimer"
                 )
                 fda_y_mid = fy + (fh - fda_only["height_pt"]) / 2.0
                 return {
                     "mode": "folded_4face",
-                    "use_smcbd_vec": use_smcbd_vec,
                     "faces": faces,
                     "tinted_faces": [qr_face, fda_face],
                     "hero": hero_plan,
@@ -4026,15 +4025,14 @@ def plan_panel_artwork_layout(
             ux, uy, uw, uh = _safe_box(upc_f)
             qx, qy, qw, qh = _safe_box(qrfda_f)
             hero_plan = _plan_hero_zone(
-                p.panel_id, hx, hy, hw, hh, brand, product_name, subtitle, cannabinoids, net_wt, use_smcbd_vec, show_brand_header=True
+                p.panel_id, hx, hy, hw, hh, brand, product_name, subtitle, cannabinoids, net_wt, has_brand_vec, show_brand_header=True
             )
             upc_plan = _plan_directions_upc_zone(
                 p.panel_id, ux, uy, uw, uh, directions, ingredients, str(upc) if upc else None, allow_upc_trunc
             )
-            qrfda_plan = _plan_qr_fda_zone(p.panel_id, qx, qy, qw, qh, fda_text, use_smcbd_vec, has_qr=has_qr, brand=brand)
+            qrfda_plan = _plan_qr_fda_zone(p.panel_id, qx, qy, qw, qh, fda_text, has_brand_vec, has_qr=has_qr, brand=brand)
             return {
                 "mode": "folded_3face",
-                "use_smcbd_vec": use_smcbd_vec,
                 "faces": faces,
                 "tinted_faces": [qrfda_f],
                 "hero": hero_plan,
@@ -4052,7 +4050,7 @@ def plan_panel_artwork_layout(
             sub_hero_w = lw - sub_qr_w - 6.0
             if sub_hero_w < 44.0:
                 raise ValueError(f"Folded 2-face panel {p.panel_id!r} face is too narrow for QR/FDA and hero content.")
-            qrfda_plan = _plan_qr_fda_zone(p.panel_id, lx, ly, sub_qr_w, lh, fda_text, use_smcbd_vec, has_qr=has_qr, brand="")
+            qrfda_plan = _plan_qr_fda_zone(p.panel_id, lx, ly, sub_qr_w, lh, fda_text, has_brand_vec, has_qr=has_qr, brand="")
             hero_plan = _plan_hero_zone(
                 p.panel_id,
                 lx + sub_qr_w + 6.0,
@@ -4064,14 +4062,14 @@ def plan_panel_artwork_layout(
                 subtitle,
                 cannabinoids,
                 net_wt,
-                use_smcbd_vec,
+                has_brand_vec,
                 show_brand_header=not bool(qrfda_plan.get("vec_box")),
             )
             upc_plan = _plan_directions_upc_zone(
                 p.panel_id, rx, ry, rw, rh, directions, ingredients, str(upc) if upc else None, allow_upc_trunc
             )
         elif has_left_content:
-            qrfda_plan = _plan_qr_fda_zone(p.panel_id, rx, ry, rw, rh, fda_text, use_smcbd_vec, has_qr=has_qr, brand="")
+            qrfda_plan = _plan_qr_fda_zone(p.panel_id, rx, ry, rw, rh, fda_text, has_brand_vec, has_qr=has_qr, brand="")
             hero_plan = _plan_hero_zone(
                 p.panel_id,
                 lx,
@@ -4083,21 +4081,20 @@ def plan_panel_artwork_layout(
                 subtitle,
                 cannabinoids,
                 net_wt,
-                use_smcbd_vec,
+                has_brand_vec,
                 show_brand_header=not bool(qrfda_plan.get("vec_box")),
             )
             upc_plan = _plan_directions_upc_zone(p.panel_id, rx, ry, rw, rh, "", "", None, allow_upc_trunc)
         else:
             hero_plan = _plan_hero_zone(
-                p.panel_id, lx, ly, lw, lh, brand, product_name, subtitle, cannabinoids, net_wt, use_smcbd_vec, show_brand_header=True
+                p.panel_id, lx, ly, lw, lh, brand, product_name, subtitle, cannabinoids, net_wt, has_brand_vec, show_brand_header=True
             )
-            qrfda_plan = _plan_qr_fda_zone(p.panel_id, rx, ry, rw, rh, "", use_smcbd_vec, has_qr=False, brand="")
+            qrfda_plan = _plan_qr_fda_zone(p.panel_id, rx, ry, rw, rh, "", has_brand_vec, has_qr=False, brand="")
             upc_plan = _plan_directions_upc_zone(
                 p.panel_id, rx, ry, rw, rh, directions, ingredients, str(upc) if upc else None, allow_upc_trunc
             )
         return {
             "mode": "folded_3face",
-            "use_smcbd_vec": use_smcbd_vec,
             "faces": faces,
             "tinted_faces": [],
             "hero": hero_plan,
@@ -4155,12 +4152,11 @@ def plan_panel_artwork_layout(
             subtitle,
             cannabinoids,
             net_wt,
-            use_smcbd_vec,
+            has_brand_vec,
             show_brand_header=True,
         )
         return {
             "mode": "flat_3zone",
-            "use_smcbd_vec": use_smcbd_vec,
             "draw_dividers": False,
             "div_left": None,
             "div_right": None,
@@ -4210,7 +4206,7 @@ def plan_panel_artwork_layout(
         try:
             qr_plan = (
                 _plan_qr_fda_zone(
-                    p.panel_id, safe_x0, safe_y0, left_w, safe_h, fda_text, use_smcbd_vec, has_qr=has_qr, brand=""
+                    p.panel_id, safe_x0, safe_y0, left_w, safe_h, fda_text, has_brand_vec, has_qr=has_qr, brand=""
                 )
                 if left_w > 0
                 else None
@@ -4228,7 +4224,7 @@ def plan_panel_artwork_layout(
                 subtitle,
                 cannabinoids,
                 net_wt,
-                use_smcbd_vec,
+                has_brand_vec,
                 show_brand_header=not placed_side_logo,
             )
             upc_plan = (
@@ -4250,7 +4246,6 @@ def plan_panel_artwork_layout(
             div_right = (safe_x0 + safe_w - right_w - col_gap * 0.5) if right_w > 0 else None
             return {
                 "mode": "flat_3zone",
-                "use_smcbd_vec": use_smcbd_vec,
                 "draw_dividers": draw_dividers and (div_left is not None or div_right is not None),
                 "div_left": div_left,
                 "div_right": div_right,
@@ -4291,16 +4286,16 @@ def _draw_planned_qr_fda(
     c: canvas.Canvas,
     qr_plan: dict[str, Any],
     coa_url: str | None,
-    smcbd_vec: dict[str, Any] | None,
+    brand_vec: dict[str, Any] | None,
     accent_col: PCMYKColor,
 ) -> None:
     if qr_plan.get("qr_rect") and coa_url:
         qx, qy, qw, _ = qr_plan["qr_rect"]
         draw_vector_qr(c, coa_url, qx, qy, qw, quiet_modules=QR_MIN_QUIET_MODULES)
-    if qr_plan.get("vec_box") and smcbd_vec:
+    if qr_plan.get("vec_box") and brand_vec:
         vx, vy, vw, vh = qr_plan["vec_box"]
         draw_normalized_vector(
-            c, smcbd_vec, vx + vw / 2.0, vy + vh / 2.0, min(46.0, vw * 0.92), CMYK_WHITE, max_h=vh * 0.92
+            c, brand_vec, vx + vw / 2.0, vy + vh / 2.0, min(46.0, vw * 0.92), CMYK_WHITE, max_h=vh * 0.92
         )
     elif qr_plan.get("brand_line"):
         bl = qr_plan["brand_line"]
@@ -4311,15 +4306,15 @@ def _draw_planned_qr_fda(
 def _draw_planned_hero(
     c: canvas.Canvas,
     hero_plan: dict[str, Any],
-    smcbd_vec: dict[str, Any] | None,
+    brand_vec: dict[str, Any] | None,
     panel_col: PCMYKColor,
     accent_col: PCMYKColor,
 ) -> None:
     cx = hero_plan["cx"]
     bh = hero_plan.get("brand_header")
     if bh:
-        if bh["kind"] == "vector" and smcbd_vec:
-            draw_normalized_vector(c, smcbd_vec, bh["cx"], bh["cy"], bh["w"], CMYK_WHITE, max_h=bh.get("max_h"))
+        if bh["kind"] == "vector" and brand_vec:
+            draw_normalized_vector(c, brand_vec, bh["cx"], bh["cy"], bh["w"], CMYK_WHITE, max_h=bh.get("max_h"))
         elif bh["kind"] == "text":
             ln = bh["line"]
             draw_tracked_text(c, ln["text"], bh["cx"], bh["y"], ln["font_name"], ln["font_size"], CMYK_WHITE, ln["tracking_pt"])
@@ -4390,7 +4385,7 @@ def build_generic_spec_artwork(spec: dict[str, Any]) -> Callable[[canvas.Canvas,
     coa_url = _resolve_spec_qr_url(spec)
 
     def _render(c: canvas.Canvas, panels: list[DielinePanel], brand_vecs: dict[str, Any]) -> None:
-        raw_smcbd_vec = brand_vecs.get("smcbd")
+        brand_vec = select_brand_vector(spec, brand_vecs)
         has_non_circle = any(op.shape != "circle" for op in panels)
 
         for p in panels:
@@ -4398,9 +4393,8 @@ def build_generic_spec_artwork(spec: dict[str, Any]) -> Callable[[canvas.Canvas,
                 p,
                 spec,
                 is_auxiliary_cap=(p.shape == "circle" and has_non_circle),
-                has_smcbd_vec=bool(raw_smcbd_vec),
+                has_brand_vec=brand_vec is not None,
             )
-            smcbd_vec = raw_smcbd_vec if plan.get("use_smcbd_vec") else None
             c.saveState()
             c.clipPath(p.make_path(c, +p.bleed), stroke=0, fill=0)
             raw_bx0, raw_by0, raw_bw, raw_bh = p.offset_bbox(+p.bleed)
@@ -4418,9 +4412,9 @@ def build_generic_spec_artwork(spec: dict[str, Any]) -> Callable[[canvas.Canvas,
                     asub = plan["arch_sub"]
                     ln = asub["line"]
                     draw_arched_text(c, ln["text"], p.cx, p.cy, asub["radius"], ln["font_name"], ln["font_size"], accent_col, ln["tracking_pt"], top_arc=True)
-                if smcbd_vec:
+                if brand_vec:
                     draw_normalized_vector(
-                        c, smcbd_vec, p.cx, plan["brand_y"], plan["brand_vec_w"], CMYK_WHITE, max_h=plan.get("brand_vec_max_h")
+                        c, brand_vec, p.cx, plan["brand_y"], plan["brand_vec_w"], CMYK_WHITE, max_h=plan.get("brand_vec_max_h")
                     )
                 elif plan["brand_line"]:
                     bl = plan["brand_line"]
@@ -4460,7 +4454,7 @@ def build_generic_spec_artwork(spec: dict[str, Any]) -> Callable[[canvas.Canvas,
                     c.translate(wx, wy)
                     c.rotate(-math.degrees(ang) if top_mode else math.degrees(ang))
                     if is_left:
-                        _draw_planned_qr_fda(c, wing_plan, coa_url, smcbd_vec, accent_col)
+                        _draw_planned_qr_fda(c, wing_plan, coa_url, brand_vec, accent_col)
                     else:
                         _draw_planned_directions_upc(c, wing_plan, str(upc) if upc else None, allow_upc_trunc, accent_col)
                     c.restoreState()
@@ -4469,9 +4463,9 @@ def build_generic_spec_artwork(spec: dict[str, Any]) -> Callable[[canvas.Canvas,
                 c.setFillColor(panel_col)
                 for tf in plan["tinted_faces"]:
                     c.rect(tf["x0"], tf["y0"], tf["x1"] - tf["x0"], tf["y1"] - tf["y0"], stroke=0, fill=1)
-                _draw_planned_hero(c, plan["hero"], smcbd_vec, panel_col, accent_col)
+                _draw_planned_hero(c, plan["hero"], brand_vec, panel_col, accent_col)
                 _draw_planned_directions_upc(c, plan["upc_zone"], str(upc) if upc else None, allow_upc_trunc, accent_col)
-                _draw_planned_qr_fda(c, plan["qr_zone"], coa_url, smcbd_vec, accent_col)
+                _draw_planned_qr_fda(c, plan["qr_zone"], coa_url, brand_vec, accent_col)
                 if mode == "folded_4face":
                     _draw_wrapped_block(c, plan["fda_box"], plan["fda_layout"], CMYK_WHITE)
 
@@ -4489,8 +4483,8 @@ def build_generic_spec_artwork(spec: dict[str, Any]) -> Callable[[canvas.Canvas,
                     if plan["div_right"] is not None:
                         c.line(plan["div_right"], by0, plan["div_right"], by0 + bh)
                 if plan["qr_zone"] is not None:
-                    _draw_planned_qr_fda(c, plan["qr_zone"], coa_url, smcbd_vec, accent_col)
-                _draw_planned_hero(c, plan["hero"], smcbd_vec, panel_col, accent_col)
+                    _draw_planned_qr_fda(c, plan["qr_zone"], coa_url, brand_vec, accent_col)
+                _draw_planned_hero(c, plan["hero"], brand_vec, panel_col, accent_col)
                 if plan["upc_zone"] is not None:
                     _draw_planned_directions_upc(c, plan["upc_zone"], str(upc) if upc else None, allow_upc_trunc, accent_col)
 
@@ -4504,7 +4498,7 @@ def main() -> None:
     parser.add_argument("--spec", default=None, help="Path to JSON packaging specification to render as press PDF")
     parser.add_argument("--out", default=None, help="Output press-ready PDF path (required with --spec)")
     parser.add_argument("--preview-dir", default=None, help="Optional directory to render PNG proof & clean artwork previews")
-    parser.add_argument("--brand-vectors", default=None, help="Optional custom normalized vector logo JSON path")
+    parser.add_argument("--brand-vectors", type=Path, help="Custom logo JSON file (overrides spec brand_vectors_path; select with brand_vector_key)")
     parser.add_argument("--calc-container", default=None, help="Stdlib JSON container spec (cylinder/tapered/pouch/carton/sleeve) to compute label dimensions")
     parser.add_argument("--encode-upca", default=None, help="Stdlib 11- or 12-digit UPC-A to validate/compute check digit and 95-module bitstring")
     parser.add_argument("--preflight", default=None, help="Run CMYK, spot-separation, overprint, and OCG preflight on an existing PDF")
@@ -4624,11 +4618,13 @@ def main() -> None:
 
     out_pdf = Path(args.out)
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
-    bv_path = Path(args.brand_vectors) if args.brand_vectors else None
+    bv_path = args.brand_vectors
+    if bv_path is None and spec.get("brand_vectors_path"):
+        bv_path = Path(args.spec).parent / spec["brand_vectors_path"]
     sheet = SmokyDielineSheet(
         out_pdf=out_pdf,
         panels=panels,
-        title=spec.get("title", "Smoky Co. Packaging Dieline"),
+        title=spec.get("title", "Packaging Dieline"),
         sku_meta=meta,
         page_w_in=sheet_w_in,
         page_h_in=sheet_h_in,

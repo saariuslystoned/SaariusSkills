@@ -34,6 +34,13 @@ repo-owned bindings and the local-only Python helpers.
   results against a stated acceptance rule. This consolidates the former
   `smoky-ci-performance` skill and preserves its capture helper and receipt
   compatibility.
+- [smoky-app-design](skills/smoky-app-design/SKILL.md): design, build, audit,
+  and verify Tactile Precision applications across Android Jetpack Compose
+  (including foldables and Material You), Web CSS (`light-dark()`), and CLI
+  surfaces with borderless tonal ladders (Obsidian Stone / Warm Alabaster),
+  Mineral Optical Triad accents with CIELCh harmonisation, dual-register
+  typography, `600.dp` adaptive layouts, two-tier Hardware HUDs, frictionless
+  OTP sheets, and stdlib design/Compose verification.
 - [smoky-character-studio](skills/smoky-character-studio/SKILL.md): bring a
   character, robot mascot, or agent persona to life through a 5-candidate
   GrillTrack funnel, a 3-sheet Master Identity Pack, `2x2` `#FF00FF` chroma-key
@@ -50,10 +57,17 @@ repo-owned bindings and the local-only Python helpers.
   `Fold Line`), stroke overprint, Modulo-10 `100% K` vector UPC-A/QR codes, and
   container-to-dieline geometry across circles, wraps, ovals, tapered cones,
   pouches, and folding cartons.
-- [agy-sidebar-session](skills/agy-sidebar-session/SKILL.md): start, message,
-  inspect, fork, wait on, stop, and export top-level Antigravity 2.0 sidebar
-  sessions across any project via `agentapi` and the 365 local
-  `LanguageServerService` ConnectRPC endpoints.
+- [smoky-video-studio](skills/smoky-video-studio/SKILL.md): produce, edit,
+  score, voice, redact, and verify short-form videos — social clips (X,
+  Reels/Shorts, YouTube), website hero loops, AI launch films, and computer-use
+  or hardware product demos with Gemini media tools, frame-accurate FFmpeg/DSP
+  editing, privacy redaction, contact-sheet frame QA, and mono phone-speaker
+  mastering.
+- [agy-sidebar-session](skills/agy-sidebar-session/SKILL.md): start, hand off,
+  message, inspect, fork, wait on, stop, and export top-level Antigravity 2.0
+  sidebar sessions locally or across SSH hosts (`--host`, `--wait`, `fleet`,
+  `quota --fleet`) via `agentapi` and the 365 `LanguageServerService` ConnectRPC
+  endpoints.
 
 For the performance migration, update prompts and configured skill references
 from `smoky-ci-performance` to `smoky-performance`. Update scripts from
@@ -103,7 +117,11 @@ approval gates. [EmDash Surface FX](skills/emdash-surface-fx/SKILL.md) adds
 page-level Bayer/halftone shaders (`dithercn` port), viewport GPU pooling,
 Pretext obstacle text layout, Ephemera receipts/rubber stamps, NumberFlow
 counters, RoughNotation ink callouts, and Tier 1/2/3 DinkusKit storefront
-guardrails. All use the same plugin installation paths below; see
+guardrails. [EmDash Stitch Design](skills/emdash-stitch-design/SKILL.md)
+redesigns a site with Google Stitch and GrillTrack, one locked variable or
+surface at a time, then carries the locked design into the site's upstream token
+and theme layers without breaking its `FEATURE_MAP.md` hooks. All use the same
+plugin installation paths below; see
 [EmDash packaging](docs/emdash-skills.md) for the upstream pin, standalone
 installation and version-specific corrections.
 
