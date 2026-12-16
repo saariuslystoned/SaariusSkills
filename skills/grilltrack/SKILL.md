@@ -37,9 +37,14 @@ Read:
   only a human may perform.
 - [references/grill-frontend/README.md](references/grill-frontend/README.md)
   only when the focused grill is visual or frontend-specific.
+- [references/state-machine-verification.md](references/state-machine-verification.md)
+  only when the focused grill introduces or changes a state machine (money,
+  holds, retries, webhooks, async cursors, or hard per-request call caps).
 
 Load only the frontend module named by its router. Do not load the frontend pack
-for CLI, API, document, device, or other non-frontend cycles.
+for CLI, API, document, device, or other non-frontend cycles. Do not load the
+state-machine verification guide for visual, copy, document, or plain CRUD
+cycles.
 
 ## Run one complete cycle
 
@@ -59,11 +64,15 @@ for CLI, API, document, device, or other non-frontend cycles.
    temporal deferrals masquerading as permanent prohibitions, or bundled
    compound overlocks. Preserve dependencies and cumulative context.
 6. Summarize the focused grill and wait for explicit shared-understanding
-   confirmation before implementation.
+   confirmation before implementation. When the lock introduces or changes a
+   state machine or hard call-budget boundary, run the local design-time check
+   in [references/state-machine-verification.md](references/state-machine-verification.md)
+   before coding.
 7. Implement only the confirmed, bounded domain in the real project.
 8. Verify behavior and fit beside earlier accepted decisions. Disclose a
    fidelity gap and improve the renderer or stop; do not present a misleading
-   mock as proof.
+   mock as proof. Mirror any locked state-machine invariants as CI-efficient
+   property tests per [references/state-machine-verification.md](references/state-machine-verification.md).
 9. When the cycle changed the project, review the verified result separately
    against repository standards and the confirmed source intent. Bind the
    review to an immutable source identity, classify its findings, and route

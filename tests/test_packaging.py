@@ -246,6 +246,12 @@ class PackagingTests(unittest.TestCase):
         scenarios = (
             sites_skill / "references" / "scenario-checks.md"
         ).read_text(encoding="utf-8")
+        verification = (
+            sites_skill / "references" / "verification.md"
+        ).read_text(encoding="utf-8")
+        content_ownership = (
+            sites_skill / "references" / "content-ownership.md"
+        ).read_text(encoding="utf-8")
         self.assertIn("playgroundDatabase", cf_hosting)
         self.assertIn("EmDashPreviewDB", cf_hosting)
         self.assertIn("56px", cf_hosting)
@@ -254,6 +260,16 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('exports["./native"].workerd', plugin_surfaces)
         self.assertIn("PLAYGROUND_LOCK=1", plugin_surfaces)
         self.assertIn("EmDashPreviewDB", scenarios)
+        self.assertIn("/_emdash/api/media", verification)
+        self.assertIn("catalog/public", verification)
+        self.assertIn("image.placeholder !== true", verification)
+        self.assertIn("/_emdash/api/media/file/*", verification)
+        self.assertIn('redirect: "manual"', verification)
+        self.assertIn("verify:media-mapping", verification)
+        self.assertIn("fallbackSrc", content_ownership)
+        self.assertIn("/_emdash/api/media/file/*", content_ownership)
+        self.assertIn('redirect: "manual"', content_ownership)
+        self.assertIn("verify:media-mapping", scenarios)
 
         deploy_main = (deploy_skill / "SKILL.md").read_text(encoding="utf-8")
         deploy_trouble = (
@@ -522,6 +538,29 @@ exit "$1"
         self.assertIn("# Greenfield design contract", contract)
         self.assertIn("Do not cleanly close", contract)
         self.assertIn("Do not impose this requirement", contract)
+
+    def test_state_machine_verification_reference_is_packaged(self) -> None:
+        skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+        normalized_skill = " ".join(skill.split())
+        guide_path = SKILL / "references" / "state-machine-verification.md"
+        self.assertTrue(guide_path.is_file())
+        guide = guide_path.read_text(encoding="utf-8")
+
+        self.assertIn(
+            "[references/state-machine-verification.md](references/state-machine-verification.md)",
+            skill,
+        )
+        self.assertIn(
+            "Do not load the state-machine verification guide",
+            normalized_skill,
+        )
+        self.assertIn("Do not load this guide for visual", guide)
+        self.assertIn("Safety", guide)
+        self.assertIn("Liveness", guide)
+        self.assertIn("Keep TLA+ local at design-time", guide)
+        self.assertIn("fast-check", guide)
+        self.assertIn("Delete test bloat before adding volume", guide)
+        self.assertIn("scheduled full sweeps", guide)
 
     def test_font_system_grill_is_packaged(self) -> None:
         frontend = (
@@ -1004,6 +1043,18 @@ exit "$1"
         )
         self.assertEqual(help_run.returncode, 0, help_run.stderr)
         self.assertIn("export-md", help_run.stdout)
+        self.assertIn("--host", help_run.stdout)
+        self.assertIn("fleet", help_run.stdout)
+        new_help_run = subprocess.run(
+            [sys.executable, str(helper), "new", "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(new_help_run.returncode, 0, new_help_run.stderr)
+        self.assertIn("--swarm-tiered", new_help_run.stdout)
+        self.assertIn("--swarm-xhigh", new_help_run.stdout)
+        self.assertIn("--dry-run", new_help_run.stdout)
 
     def test_smoky_github_design_skill_is_packaged_and_verifies_assets(self) -> None:
         skill = (GITHUB_DESIGN_SKILL / "SKILL.md").read_text(encoding="utf-8")

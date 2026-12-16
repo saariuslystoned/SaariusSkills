@@ -57,10 +57,11 @@ repo-owned bindings and the local-only Python helpers.
   or hardware product demos with Gemini media tools, frame-accurate FFmpeg/DSP
   editing, privacy redaction, contact-sheet frame QA, and mono phone-speaker
   mastering.
-- [agy-sidebar-session](skills/agy-sidebar-session/SKILL.md): start, message,
-  inspect, fork, wait on, stop, and export top-level Antigravity 2.0 sidebar
-  sessions across any project via `agentapi` and the 365 local
-  `LanguageServerService` ConnectRPC endpoints.
+- [agy-sidebar-session](skills/agy-sidebar-session/SKILL.md): start, hand off,
+  message, inspect, fork, wait on, stop, and export top-level Antigravity 2.0
+  sidebar sessions locally or across SSH hosts (`--host`, `--wait`, `fleet`,
+  `quota --fleet`) via `agentapi` and the 365 `LanguageServerService` ConnectRPC
+  endpoints.
 
 For the performance migration, update prompts and configured skill references
 from `smoky-ci-performance` to `smoky-performance`. Update scripts from
@@ -110,7 +111,11 @@ approval gates. [EmDash Surface FX](skills/emdash-surface-fx/SKILL.md) adds
 page-level Bayer/halftone shaders (`dithercn` port), viewport GPU pooling,
 Pretext obstacle text layout, Ephemera receipts/rubber stamps, NumberFlow
 counters, RoughNotation ink callouts, and Tier 1/2/3 DinkusKit storefront
-guardrails. All use the same plugin installation paths below; see
+guardrails. [EmDash Stitch Design](skills/emdash-stitch-design/SKILL.md)
+redesigns a site with Google Stitch and GrillTrack, one locked variable or
+surface at a time, then carries the locked design into the site's upstream token
+and theme layers without breaking its `FEATURE_MAP.md` hooks. All use the same
+plugin installation paths below; see
 [EmDash packaging](docs/emdash-skills.md) for the upstream pin, standalone
 installation and version-specific corrections.
 
