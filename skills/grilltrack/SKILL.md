@@ -109,12 +109,20 @@ Run the standard-library ledger CLI from this skill directory:
 
 ```bash
 python3 scripts/grilltrack_ledger.py --project <project-root> init \
-  --title "<track title>" --output summary
+  --title "<track title>" --target-file <src/file.ts> --output summary
 python3 scripts/grilltrack_ledger.py --project <project-root> new \
   --title "<next track title>" --output summary
 python3 scripts/grilltrack_ledger.py --project <project-root> show
+python3 scripts/grilltrack_ledger.py --project <project-root> status
 python3 scripts/grilltrack_ledger.py --project <project-root> validate
 ```
+
+Declare owned files with repeatable `--target-file` on `init`, `new`, and
+`focus`. `status` shows the current track plus sibling worktree tracks and
+flags same-file overlaps. Pause records worktree/branch/PR/base metadata for
+bounce-back; `resume --output summary` reports the recorded track, worktree,
+branch, PR ref, next safe action, and whether the caller is in the recorded
+worktree/branch.
 
 Prefer `--output summary` for ordinary agent lifecycle transitions: it emits a bounded
 JSON receipt containing current track/decision status, update time, and the
@@ -125,7 +133,38 @@ the selector.
 
 Use `new` after a closed track. It preserves the prior ledger and event log
 under `.grilltrack/archive/<track-id>/`, links the successor, and starts clean
-active state. Never overwrite or delete a closed track to continue.
+active state. Never overwrite or delete a closed track to continue. `new`
+fails closed when the current worktree already has an `active` or `paused`
+track: resume the paused track, close only when done, or create a separate
+isolated worktree for a concurrent track. It never archives or overwrites a
+paused predecessor.
+
+## Run concurrent tracks across isolated worktrees
+
+- **Unit of isolation:** one `active`/`paused` track per checkout/worktree.
+  Concurrent cycles run only in separate isolated Git worktrees/branches
+  created from the intended base (`origin/main`, or an explicitly named
+  stacked PR branch passed as `--base-ref`). Never commit directly to
+  `main` as the concurrency model and never use a global ledger; the ledger
+  stays project-local at `.grilltrack/ledger.json`.
+- **Pause is the bounce-back primitive.** `pause` records the reason, next
+  safe action, plus worktree path, branch, PR ref, and base ref in the ledger
+  (never chat-only) and leaves the track `paused`. `close` remains immutable
+  and is never used for bounce-back. `resume` restores the same track and
+  reports the recorded track ID, worktree, branch, PR ref, and next safe
+  action, flagging when the caller is in a different worktree/branch.
+- **Same-file overlap guard:** declare `--target-file` claims on `init`,
+  `new`, and `focus`. `status` discovers sibling worktrees via
+  `git worktree list --porcelain` and reads each sibling
+  `.grilltrack/ledger.json` read-only. Claiming a file owned by an
+  `active`/`paused` sibling fails closed; `status` reports the overlap with
+  file, sibling track, worktree, branch, and status.
+- **Hygiene:** keep `.grilltrack/ledger.json`, `events.jsonl`, `archive/`,
+  and curated `proof/` committed on the track's own branch/PR; only
+  `.grilltrack/work/` is ignored. Never set `assume-unchanged` or
+  `skip-worktree` on the ledger: it would hide pause/close from `git status`
+  and leave other sessions reading a stale track. Review proof is bound to
+  an immutable source identity, never a mutable branch name.
 
 For divergent tracks in the same Git repository, use the explicit plan/apply
 workflow in [references/reconciliation.md](references/reconciliation.md). It
