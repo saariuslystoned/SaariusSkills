@@ -1,0 +1,25 @@
+review packaged correction for changed upstream excerpt: references/block-kit.md
+packaged EmDash skill drift: emdash-cli
+refusing symlink in packaged skill: upgrading-emdash
+----------------------------------------------------------------------
+Ran 258 tests in 102.281s
+
+OK
+EmDash packaged skills updated
+EmDash packaged skills clean
+EmDash packaged skills updated
+EmDash packaged skills clean
+EmDash packaged skills updated
+EmDash packaged skills clean
+PStack updated: 10 upstream skills; a4e608ce76e0cedec352eaedbd369c3eb08c26bd; local skills untouched
+PStack updated: 10 upstream skills; a4e608ce76e0cedec352eaedbd369c3eb08c26bd; local skills untouched
+PStack check clean: 10 upstream + 2 local skills; a4e608ce76e0cedec352eaedbd369c3eb08c26bd
+PStack updated: 10 upstream skills; a4e608ce76e0cedec352eaedbd369c3eb08c26bd; local skills untouched
+PStack updated: 10 upstream skills; 75496ca1a53979d1a08d16fff15204d7f2325a0b; local skills untouched
+PStack check clean: 10 upstream + 2 local skills; 2776ddd2355d6d6c8747d3964600f28daf62f049
+PStack updated: 10 upstream skills; 75496ca1a53979d1a08d16fff15204d7f2325a0b; local skills untouched
+PStack updated: 10 upstream skills; 13dcb656b194957775f69c9ba7f3dae65891fd97; local skills untouched
+PStack check clean: 10 upstream + 2 local skills; 13dcb656b194957775f69c9ba7f3dae65891fd97
+PStack updated: 10 upstream skills; 75496ca1a53979d1a08d16fff15204d7f2325a0b; local skills untouched
+PStack updated: 10 upstream skills; 75496ca1a53979d1a08d16fff15204d7f2325a0b; local skills untouched
+PStack updated: 10 upstream skills; 75496ca1a53979d1a08d16fff15204d7f2325a0b; local skills untouched
