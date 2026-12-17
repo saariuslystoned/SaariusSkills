@@ -53,6 +53,7 @@ When calling `generate_screen_from_text`:
   N. **[Closing section, e.g. the footer]:** [Its real content]
   ```
 - Build the section list from the captured route's own sections, in page order. Do not add sections, controls, or chrome the page does not have.
+- When the site has owner-supplied brand assets (`.stitch/assets.json`), every variant prompt carries the sentence "Keep every supplied logo and brand image intact; do not redraw, substitute, or invent brand marks.", `aspects` is set explicitly without `IMAGES`, and downloaded variants pass the offline brand-slot checker before judging ([grilltrack-visual-cycle.md](grilltrack-visual-cycle.md) §1a).
 - When calling `edit_screens` or uploading deterministic HTML via `stitch_upload_file` (`screens:batchCreate`) for single-variable or tiebreaker rounds, explicit hex codes, CSS custom properties, and layout adjustments **are** used so locked variables stay 100% constant.
 
 ## 3. `update_design_system` Theme Schema

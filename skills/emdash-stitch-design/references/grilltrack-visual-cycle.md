@@ -35,6 +35,57 @@ Rather than prompting Stitch in a vacuum, start from the real verified EmDash ro
      ```
    - (Or call `stitch_upload_file` via `stitch-mcp` in `ai-shed`.)
 
+## 1a. Owner Brand Assets (Site Already Has Supplied Assets)
+
+When the site's owner has already supplied brand assets (logos, a hero, a favicon, plugin marks), those exact assets are the only brand images any screen may show. Never generate, redraw, or substitute a stand-in for a slot the owner supplied. This section is the one home for that rule; SKILL.md steps 1–3 and 6 point here.
+
+1. **Intake — record every supplied asset in `.stitch/assets.json` before the first capture or generation:**
+   ```json
+   {
+     "schema_version": "emdash-stitch-brand-assets/v1",
+     "assets": [
+       {
+         "id": "site-logo",
+         "role": "plugin_logo",
+         "slot": "site-logo",
+         "path": "public/brand/logo.svg",
+         "data_uri": "data:image/svg+xml;base64,...",
+         "sha256": "<sha256 of the supplied file bytes>"
+       },
+       {
+         "id": "hero",
+         "role": "hero",
+         "slot": "hero",
+         "url": "https://example.com/brand/hero.png",
+         "light": { "data_uri": "data:image/png;base64,..." },
+         "dark": { "data_uri": "data:image/png;base64,..." }
+       }
+     ]
+   }
+   ```
+   - Fields: `id` (unique, required), `role` (`hero`, `trio`, `plugin_logo`, `favicon`, `logo`, `brand_image`, or `other`), `path` (repo-relative source file), optional `slot` (the `data-brand-slot` value; defaults to `id`), optional `light`/`dark` variants (a data URI / URL string, or an object with `data_uri`, `url`, `path`, and/or `sha256`), a `data_uri` or an owner-approved public `url`, and optional `sha256` and `required` (defaults to `true`). Every asset must declare at least one verifiable form (`data_uri`, `url`, `sha256`, inline `svg`, or a readable `path`).
+   - Mark each brand position in captured and hand-authored HTML with `data-brand-slot="<slot>"` on the `<img>`, `<svg>`, or its wrapping element, so the slot stays identifiable after generation.
+2. **Make each asset loadable by Stitch before upload:** embed it in the captured HTML as a data URI or inline SVG, or serve it from an owner-approved public URL recorded as that asset's `url`. Never reference a private repository raw URL (`raw.githubusercontent.com/...` or a private `github.com/.../blob/...` URL): Stitch cannot fetch it, so the slot renders blank or gets replaced. The only exception is a URL the owner has approved as public and that is recorded verbatim as an asset `url` in the manifest.
+3. **Show each key asset on the canvas as its own reference screen**, so both the owner and Stitch can see the real marks. Upload one small reference HTML (or image) screen per key asset:
+   ```bash
+   stitch upload screen .stitch/assets/site-logo.html --project <PROJECT_ID> --title "Asset · Site Logo" --json
+   ```
+   (Or call `stitch_upload_file` via `stitch-mcp` with the same title.) Title every asset screen `Asset · <Role>` and keep them in their own canvas row (§2).
+4. **Variant calls — the `aspects` guard:** always set `aspects` explicitly; never leave it empty. While `.stitch/assets.json` declares supplied assets, never include `IMAGES` — generation may not touch imagery the owner supplied:
+   ```bash
+   stitch generate variant --project <PROJECT_ID> --screen <BASELINE_SCREEN_ID> --count 5 \
+     --aspects LAYOUT,COLOR_SCHEME,TEXT_FONT \
+     --prompt "Keep every supplied logo and brand image intact; do not redraw, substitute, or invent brand marks. ..." --json
+   ```
+   The MCP path is identical: call `generate_variants` with an explicit `aspects` list without `IMAGES`, and the same keep-intact prompt sentence verbatim.
+5. **Post-generation verification — check every variant before the owner sees it:** download each variant's HTML, then run the deterministic offline checker from this skill. It exits non-zero with the exact slot and reason when a required slot is missing, swapped for a generated image, or points at a forbidden private-repository URL:
+   ```bash
+   stitch download screen <SCREEN_ID> --project <PROJECT_ID> --html --output .stitch/downloads/<SCREEN_ID>
+   python3 <skill-dir>/scripts/verify_brand_assets.py --manifest .stitch/assets.json .stitch/downloads/*/index.html
+   ```
+   (MCP: `stitch_download_screen`, then the same script; add `--json` for a machine-readable report.) A variant that fails is repaired with the real supplied asset or dropped before presentation — never shown to the owner as-is.
+6. **Carry the assets forward:** in controlled rounds where the agent uploads its own HTML (§2 item 2), embed the exact same supplied assets — the same data URIs, inline SVGs, and `data-brand-slot` markers from the manifest — in every candidate, and re-run the checker on the downloads before judging the round.
+
 ## 2. Generating 5 GrillTrack Candidates & Tiebreaker Hybrids
 
 1. **Initial Exploration (`stitch generate variant` or MCP `generate_variants`):**
@@ -48,8 +99,10 @@ Rather than prompting Stitch in a vacuum, start from the real verified EmDash ro
      --prompt "Explore 5 materially distinct visual directions for <the site and its audience in one line>..." \
      --json
    ```
+   - Always set `--aspects` explicitly. When the site has supplied brand assets, apply the §1a guard: no `IMAGES` aspect, the keep-intact prompt sentence, and the §1a post-generation checker on every downloaded variant before it is shown or judged.
 2. **Controlled Single-Variable & Per-Surface Rounds (Deterministic HTML Upload + Asset Download):**
    - Once the core layout is chosen, use `stitch upload screen <file> --route <route> --title "<title>" --project <PROJECT_ID> --json` (or `stitch_upload_file`) and `stitch download screen <SCREEN_ID> --project <PROJECT_ID> --html --image --output <DIR>` (or `stitch_download_screen` with `width: 2560` for full-resolution FIFE PNGs) to make the candidates for each later single-variable round (palette, type) and for any candidate that changes only already-locked values. Surface rounds explore composition, so generate their candidates from the captured route (variants, or a prompt built from its anatomy per [taste-and-prompts.md](taste-and-prompts.md) §2). Hand-authoring surface candidates is slow, and in capped runs it left surfaces unjudged.
+   - In these agent-uploaded rounds, embed the exact supplied brand assets in every candidate and re-run the §1a checker on the downloads (§1a item 6).
    - Use `stitch url project <PROJECT_ID> --json` / `stitch url screen <SCREEN_ID> --project <PROJECT_ID> --json` for canonical Stitch Canvas links, or `stitch serve -p <PROJECT_ID> --port 3000` to launch a local preview server.
    - **Canvas Layout: A Named Group per Round or Surface (Re-flow After Each Round):**
      - Stitch appends every new frame to a single horizontal row at `+1380px` steps. Once `max(x)` passes `~60,000px` (~44 screens), new `screenInstances` stop attaching. Variants of an uploaded screen with no device type also get 390 px placeholders that are later resized without moving their neighbours, so frames overlap ([stitch-sdk#383](https://github.com/google-labs-code/stitch-sdk/issues/383)). Placeholders can also stay labelled "Generating Screen..." after the screen is done.
