@@ -126,6 +126,10 @@ never a silent mask for an empty Media Library (`/_emdash/api/media` with
 `count = 0`); verify library population through the
 [media mapping gate](verification.md#media-library-and-commerce-media-mapping-gate).
 
+For 3D stages, keep runtime `.glb` geometry in `public/models/` and reference
+an editable `.webp` poster from the Media Library. Keep the poster visible
+until `onModelLoaded` mounts the mesh, including when WebGL or loading fails.
+
 ## Commerce media reference model
 
 WooCommerce's documentation and source (the product images document, the v3

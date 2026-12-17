@@ -131,7 +131,15 @@ class PackagingTests(unittest.TestCase):
 
     def test_emdash_skills_discoverable_with_licenses(self) -> None:
         upstream = ("building-emdash-site", "creating-plugins", "emdash-cli", "upgrading-emdash")
-        names = ("emdash-sites", "emdash-commerce", "emdash-ci-deploy", "emdash-stitch-design", "emdash-surface-fx", *upstream)
+        names = (
+            "emdash-sites",
+            "emdash-commerce",
+            "emdash-ci-deploy",
+            "emdash-motion-studio",
+            "emdash-stitch-design",
+            "emdash-surface-fx",
+            *upstream,
+        )
         cursor = json.loads((ROOT / ".cursor-plugin/plugin.json").read_text())
         codex = json.loads((ROOT / ".codex-plugin/plugin.json").read_text())
         self.assertEqual(codex["skills"], ["./skills/", "./vendor/pstack/skills/"])
@@ -186,6 +194,312 @@ class PackagingTests(unittest.TestCase):
 
         ref_text = (skill / "references" / "teknium-catalog-and-astro-recipes.md").read_text(encoding="utf-8")
         self.assertIn("assets/ephemera.js", ref_text)
+
+    def test_emdash_motion_studio_resources_and_builder_are_packaged(self) -> None:
+        import re
+        import subprocess
+        import tempfile
+
+        skill = ROOT / "skills" / "emdash-motion-studio"
+        surface_skill = ROOT / "skills" / "emdash-surface-fx"
+        self.assertTrue((skill / "SKILL.md").is_file())
+        self.assertTrue((skill / "LICENSE").is_file())
+        self.assertFalse((skill / "assets/vendor").exists())
+        for asset in (skill / "assets").rglob("*"):
+            if asset.is_file():
+                self.assertLess(asset.stat().st_size, 250_000, str(asset))
+                self.assertNotEqual(asset.suffix, ".glb", str(asset))
+        for eng in ("core.js", "multiplane.js", "choreo.js", "tactile-audio.js"):
+            self.assertTrue((skill / "assets" / eng).is_file())
+            self.assertIsNone(re.search(r"\bany\b", (skill / "assets" / eng).read_text(encoding="utf-8")))
+        for ex in (
+            "toaster.html",
+            "lamp.html",
+            "claw.html",
+            "harbor-transit-multiplane.html",
+            "foundry-hoist-multiplane.html",
+            "argon-orbital-choreo.html",
+            "dinkuskit-macbook-commerce.html",
+            "dinkuskit-macbook-illustrated.html",
+            "dinkuskit-macbook-pbr.html",
+            "dinkuskit-plugin-cubes-pbr.html",
+            "dinkuskit-macbook-frameworks.html",
+            "DinkusKitCommerceMacbook.astro",
+        ):
+            self.assertTrue((skill / "assets" / "examples" / ex).is_file(), ex)
+        self.assertIsNone(
+            re.search(r"\bany\b", (skill / "assets" / "examples" / "foundry-hoist-multiplane.html").read_text(encoding="utf-8"))
+        )
+        self.assertIsNone(
+            re.search(r"\bany\b", (skill / "assets" / "examples" / "dinkuskit-macbook-commerce.html").read_text(encoding="utf-8"))
+        )
+        self.assertIsNone(
+            re.search(r"\bany\b", (skill / "assets" / "examples" / "dinkuskit-macbook-pbr.html").read_text(encoding="utf-8"))
+        )
+        self.assertIsNone(
+            re.search(r"\bany\b", (skill / "assets" / "examples" / "dinkuskit-plugin-cubes-pbr.html").read_text(encoding="utf-8"))
+        )
+        self.assertIsNone(
+            re.search(r"\bany\b", (skill / "assets" / "examples" / "dinkuskit-macbook-illustrated.html").read_text(encoding="utf-8"))
+        )
+        self.assertIsNone(
+            re.search(r"\bany\b", (skill / "assets" / "examples" / "DinkusKitCommerceMacbook.astro").read_text(encoding="utf-8"))
+        )
+        for ref in (
+            "astro-integration.md",
+            "multiplane-and-pigment-drift.md",
+            "grilltrack-progressive-workflow.md",
+            "tactile-foil-and-web-audio.md",
+            "threejs-studio-pbr.md",
+        ):
+            self.assertTrue((skill / "references" / ref).is_file())
+        for script in ("build.py", "verify_motion.py"):
+            self.assertTrue((skill / "scripts" / script).is_file())
+
+        tactile_js = (skill / "assets" / "tactile-audio.js").read_text(encoding="utf-8")
+        self.assertIn("function renderBarcodeSvg(", tactile_js)
+        self.assertIn("function mountReceipt(", tactile_js)
+        self.assertIn("function mountRubberStamp(", tactile_js)
+
+        skill_text = (skill / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("High-Leverage Website Placement Guide (Strong Defaults + Open Experimentation)", skill_text)
+        self.assertIn("purely reveals the coupon code + copies it to clipboard", skill_text)
+        self.assertIn("Align on Website Placement + Single User Trigger (`chrome: 'stage-only'` Default)", skill_text)
+        self.assertIn("Progressive GrillTrack Animation Workflow", skill_text)
+        self.assertIn("Round 0 — 5 Materially Distinct End-to-End Build Frameworks", skill_text)
+        self.assertIn("Rounds 1..N — Piece-by-Piece Build, Render & Grill Loop", skill_text)
+        self.assertIn("Mode D — Tactile Paper, Holographic Foil & Tear-Off Pass", skill_text)
+        self.assertIn("Optional Add-On: Procedural Web Audio Micro-Foley", skill_text)
+        self.assertIn("editorial lookbooks / magazine-style story pages", skill_text)
+        self.assertIn("Mode A2 — Studio WebGL 3D PBR", skill_text)
+        self.assertIn("Paired `.glb` 3D Stage + CMS `.webp` Poster (`onModelLoaded` Progressive Reveal)", skill_text)
+        self.assertIn("--three-url", skill_text)
+        self.assertIn("Never hand-draw a fake website UI with `ctx.fillRect`", skill_text)
+
+        pbr_ref_text = (skill / "references" / "threejs-studio-pbr.md").read_text(encoding="utf-8")
+        self.assertIn("Paired `.glb` 3D Stage + EmDash Media Library `.webp` Poster", pbr_ref_text)
+        self.assertIn("--model-url", pbr_ref_text)
+
+        ownership = (ROOT / "skills/emdash-sites/references/content-ownership.md").read_text(encoding="utf-8")
+        self.assertIn("public/models/", ownership)
+        self.assertIn("onModelLoaded", ownership)
+
+        workflow_ref_text = (skill / "references" / "grilltrack-progressive-workflow.md").read_text(encoding="utf-8")
+        self.assertIn("Website Placement + Single User Trigger (`chrome: 'stage-only'` Default)", workflow_ref_text)
+        self.assertIn("purely revealing the coupon code + copying it to the clipboard", workflow_ref_text)
+
+        metadata = (skill / "agents" / "openai.yaml").read_text(encoding="utf-8")
+        self.assertIn("allow_implicit_invocation: true", metadata)
+        self.assertIn("$emdash-motion-studio", metadata)
+
+        license_text = (skill / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("April Zhu", license_text)
+        self.assertIn("Tolga Cohce", license_text)
+        self.assertIn("Three.js Authors", license_text)
+        self.assertIn("Ryan's Anatomy", license_text)
+
+        multiplane_js = (skill / "assets" / "multiplane.js").read_text(encoding="utf-8")
+        self.assertIn("function smooth7(", multiplane_js)
+        self.assertIn("function preintegratePeriodicPendulum(", multiplane_js)
+        self.assertIn("function timelapse(", multiplane_js)
+        self.assertIn("function renderTimelapse(", multiplane_js)
+        self.assertIn("function renderPlate(", multiplane_js)
+        self.assertIn("MutationObserver", multiplane_js)
+
+        verify_py = (skill / "scripts" / "verify_motion.py").read_text(encoding="utf-8")
+        self.assertIn("Emulation.setDeviceMetricsOverride", verify_py)
+        self.assertIn("--record-mp4", verify_py)
+        self.assertIn("--record-gif", verify_py)
+        verify_help = subprocess.run(
+            [sys.executable, str(skill / "scripts" / "verify_motion.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(verify_help.returncode, 0, verify_help.stderr)
+        self.assertIn("--record-mp4", verify_help.stdout)
+        self.assertIn("--record-gif", verify_help.stdout)
+
+        self.assertLessEqual(len(skill_text.splitlines()), 500)
+        self.assertIn("Hard Asset-Fidelity Rule", skill_text)
+        self.assertIn("smooth7", skill_text)
+        for doc in skill.rglob("*.md"):
+            doc_text = doc.read_text(encoding="utf-8")
+            self.assertNotIn("/Users/", doc_text, str(doc))
+            self.assertNotIn("/home/", doc_text, str(doc))
+            for target in re.findall(r"\]\(([^)]+)\)", doc_text):
+                if "://" not in target and not target.startswith("#"):
+                    self.assertTrue(
+                        (doc.parent / target.split("#")[0]).is_file(),
+                        f"{doc}: {target}",
+                    )
+
+        choreo_js = (skill / "assets" / "choreo.js").read_text(encoding="utf-8")
+        self.assertIn("ui.updateScroll", choreo_js)
+        self.assertIn("addEventListener('scroll'", choreo_js)
+        self.assertIn("MutationObserver", choreo_js)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            out_html = tmp_dir / "toaster.out.html"
+            out_astro = tmp_dir / "ToasterCutaway.astro"
+            out_mp_astro = tmp_dir / "HarborMultiplane.astro"
+            out_hoist_astro = tmp_dir / "FoundryHoistMultiplane.astro"
+            out_ch_astro = tmp_dir / "ArgonChoreo.astro"
+            out_dk_astro = tmp_dir / "DinkusKitCommerceMacbook.astro"
+            out_fw_html = tmp_dir / "dinkuskit-macbook-frameworks.out.html"
+            out_fw_astro = tmp_dir / "DinkusKitMacbookFrameworks.astro"
+            out_sfx_astro = tmp_dir / "DinkusKitSurfaceFxShowcase.astro"
+            out_pbr_html = tmp_dir / "dinkuskit-macbook-pbr.out.html"
+            out_cubes_html = tmp_dir / "dinkuskit-plugin-cubes-pbr.out.html"
+            subprocess.run(
+                ["python3", str(skill / "scripts" / "build.py"), str(skill / "assets" / "examples" / "toaster.html"), str(out_html)],
+                check=True,
+            )
+            subprocess.run(
+                ["python3", str(skill / "scripts" / "build.py"), str(skill / "assets" / "examples" / "toaster.html"), str(out_astro), "--astro"],
+                check=True,
+            )
+            subprocess.run(
+                ["python3", str(skill / "scripts" / "build.py"), str(skill / "assets" / "examples" / "harbor-transit-multiplane.html"), str(out_mp_astro), "--astro"],
+                check=True,
+            )
+            subprocess.run(
+                ["python3", str(skill / "scripts" / "build.py"), str(skill / "assets" / "examples" / "foundry-hoist-multiplane.html"), str(out_hoist_astro), "--astro", "--strict-no-any"],
+                check=True,
+            )
+            subprocess.run(
+                ["python3", str(skill / "scripts" / "build.py"), str(skill / "assets" / "examples" / "argon-orbital-choreo.html"), str(out_ch_astro), "--astro"],
+                check=True,
+            )
+            subprocess.run(
+                ["python3", str(skill / "scripts" / "build.py"), str(skill / "assets" / "examples" / "dinkuskit-macbook-commerce.html"), str(out_dk_astro), "--astro", "--strict-no-any"],
+                check=True,
+            )
+            subprocess.run(
+                ["python3", str(skill / "scripts" / "build.py"), str(skill / "assets" / "examples" / "dinkuskit-macbook-frameworks.html"), str(out_fw_html)],
+                check=True,
+            )
+            subprocess.run(
+                ["python3", str(skill / "scripts" / "build.py"), str(skill / "assets" / "examples" / "dinkuskit-macbook-frameworks.html"), str(out_fw_astro), "--astro"],
+                check=True,
+            )
+            subprocess.run(
+                ["python3", str(skill / "scripts" / "build.py"), str(surface_skill / "assets" / "examples" / "dinkuskit-surface-fx-showcase.html"), str(out_sfx_astro), "--astro", "--strict-no-any"],
+                check=True,
+            )
+            subprocess.run(
+                ["python3", str(skill / "scripts" / "build.py"), str(skill / "assets" / "examples" / "dinkuskit-macbook-pbr.html"), str(out_pbr_html)],
+                check=True,
+            )
+            subprocess.run(
+                ["python3", str(skill / "scripts" / "build.py"), str(skill / "assets" / "examples" / "dinkuskit-plugin-cubes-pbr.html"), str(out_cubes_html)],
+                check=True,
+            )
+            html_body = out_html.read_text(encoding="utf-8")
+            astro_body = out_astro.read_text(encoding="utf-8")
+            mp_astro_body = out_mp_astro.read_text(encoding="utf-8")
+            hoist_astro_body = out_hoist_astro.read_text(encoding="utf-8")
+            self.assertIn('chrome = "stage-only"', astro_body)
+            self.assertIn('chrome = "stage-only"', hoist_astro_body)
+            self.assertIn("function smooth7(", hoist_astro_body)
+            self.assertIn("function preintegratePeriodicPendulum(", hoist_astro_body)
+            self.assertIsNone(re.search(r"\bany\b", hoist_astro_body))
+            ch_astro_body = out_ch_astro.read_text(encoding="utf-8")
+            dk_astro_body = out_dk_astro.read_text(encoding="utf-8")
+            fw_html_body = out_fw_html.read_text(encoding="utf-8")
+            fw_astro_body = out_fw_astro.read_text(encoding="utf-8")
+            sfx_astro_body = out_sfx_astro.read_text(encoding="utf-8")
+            pbr_html_body = out_pbr_html.read_text(encoding="utf-8")
+            cubes_html_body = out_cubes_html.read_text(encoding="utf-8")
+            for page in (pbr_html_body, cubes_html_body):
+                self.assertLess(len(page.encode()), 250_000)
+                cdn = "https://cdn.jsdelivr.net/npm/three@0.128.0/"
+                three = page.index(cdn + "build/three.min.js")
+                loader = page.index(cdn + "examples/js/loaders/GLTFLoader.js")
+                self.assertLess(three, loader)
+                self.assertLess(loader, page.index("new THREE.GLTFLoader()"))
+                self.assertIn("loader.load(", page)
+                self.assertNotIn("../vendor/", page)
+                self.assertNotIn("_GLB_B64", page)
+                self.assertNotIn("loader.parse(", page)
+            self.assertIn('data-motion-model="/models/macbook-pro.glb"', pbr_html_body)
+            self.assertIn('data-motion-model="/models/plugins/commerce.glb"', cubes_html_body)
+            self.assertIsNone(re.search(r"\bany\b", dk_astro_body))
+            self.assertIsNone(re.search(r"\bany\b", sfx_astro_body))
+            self.assertIn("function mountDitherShader(", sfx_astro_body)
+            self.assertIn("function mountReceipt(", sfx_astro_body)
+            self.assertIn("data-rough-path", sfx_astro_body)
+            self.assertIn("getTotalLength", sfx_astro_body)
+            self.assertIn('id="sfx-hero-shader"', sfx_astro_body)
+            self.assertIn('id="sfx-receipt-mount"', sfx_astro_body)
+            self.assertIn("function mountFigure(", html_body)
+            self.assertNotIn('<script src="core.js"></script>', html_body)
+            self.assertIn("data-motion-stage", astro_body)
+            self.assertIn("--color-canvas", astro_body)
+            self.assertIn("window.__EMDASH_MOTION_TARGET", astro_body)
+            self.assertIn("document.currentScript", astro_body)
+            self.assertNotIn("stages[stages.length - 1]", astro_body)
+            self.assertIn("function mountMultiplane(", mp_astro_body)
+            self.assertIn("function mountChoreo(", ch_astro_body)
+            self.assertIn("function mountFigure(", dk_astro_body)
+            self.assertIn("THREE.WebGLRenderer", (skill / "assets" / "examples" / "dinkuskit-macbook-pbr.html").read_text(encoding="utf-8"))
+            self.assertIn("THREE.WebGLRenderer", pbr_html_body)
+            self.assertIn("screens/${key}.webp", pbr_html_body)
+            self.assertIn("function createMicroFoley(", fw_html_body)
+            self.assertIn("color-scheme: light;", fw_html_body)
+            for cid in (
+                "c1-assembly-line",
+                "c2-command-island",
+                "c3-vertical-tower",
+                "c4-cockpit-hud",
+                "c5-radial-turntable",
+            ):
+                self.assertIn(cid, fw_html_body)
+                self.assertIn(cid, fw_astro_body)
+
+    def test_motion_studio_local_pbr_and_tactile_builds(self) -> None:
+        skill = ROOT / "skills/emdash-motion-studio"
+        build = [sys.executable, str(skill / "scripts/build.py")]
+        with tempfile.TemporaryDirectory() as tmp:
+            for example, names in (
+                ("macbook", ["macbook-pro"]),
+                ("plugin-cubes", ["payments", "ship", "inventory", "commerce"]),
+            ):
+                src = skill / f"assets/examples/dinkuskit-{example}-pbr.html"
+                for extension in ("html", "astro"):
+                    out = Path(tmp) / f"Stage.{extension}"
+                    subprocess.run([*build, src, out, "--strict-no-any",
+                                    "--three-url", "/lib/three.js", "--loader-url", "/lib/loader.js",
+                                    "--model-url", "/custom/{name}.glb?v=1&x=2"], check=True)
+                    page = out.read_text(encoding="utf-8")
+                    self.assertNotIn("cdn.jsdelivr.net", page)
+                    self.assertLess(page.index('src="/lib/three.js"'), page.index('src="/lib/loader.js"'))
+                    self.assertLess(page.index('src="/lib/loader.js"'), page.index("new THREE.WebGLRenderer"))
+                    if extension == "astro":
+                        self.assertEqual(page.count("<script is:inline data-motion-runtime="), 2)
+                    for name in names:
+                        self.assertIn(f'data-motion-model="/custom/{name}.glb?v=1&amp;x=2"', page)
+
+            src = Path(tmp) / "receipt.html"
+            src.write_text('<body><script src="tactile-audio.js"></script></body>', encoding="utf-8")
+            out = Path(tmp) / "Receipt.astro"
+            subprocess.run([*build, src, out, "--strict-no-any"], check=True)
+            page = out.read_text(encoding="utf-8")
+            for name in ("createMicroFoley", "mountReceipt", "mountFoilTicket", "mountRubberStamp"):
+                self.assertIn(f"function {name}(", page)
+
+    def test_motion_verifier_requires_all_webgl_stages_to_render(self) -> None:
+        import runpy
+
+        audit = runpy.run_path(str(ROOT / "skills/emdash-motion-studio/scripts/verify_motion.py"))["audit_dom"]
+        ready = '<div data-motion-model="/a.glb" data-motion-ready="1"><canvas></canvas></div>'
+        pending = '<div data-motion-model="/b.glb"></div>'
+        overlay = '<svg id="fig">' + '<rect/>' * 6 + '</svg>'
+        self.assertTrue(audit(ready)["passed"])
+        self.assertTrue(audit(overlay)["passed"])
+        self.assertFalse(audit(overlay + ready + pending)["passed"])
+        self.assertFalse(audit('<html data-errors="gltf-load-error">' + ready + '</html>')["passed"])
 
     def test_emdash_ci_deploy_resources_are_packaged(self) -> None:
         skill = ROOT / "skills" / "emdash-ci-deploy"
