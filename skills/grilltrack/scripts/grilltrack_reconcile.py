@@ -1088,8 +1088,34 @@ def parse_suffix_event_envelope(raw_line, plan, seen_event_ids, *, allow_fixture
     return event
 
 
+def _optional_nonempty_str(value):
+    return value is None or (isinstance(value, str) and bool(value.strip()))
+
+
+def _valid_claimed_files(values, api=None):
+    if not isinstance(values, list):
+        return False
+    if not all(isinstance(item, str) and bool(item.strip()) for item in values):
+        return False
+    if len(values) != len(set(values)) or values != sorted(values):
+        return False
+    if api is None:
+        import grilltrack_ledger as api
+    normalizer = getattr(api, "normalize_claimed_file", None)
+    if normalizer is not None:
+        for item in values:
+            try:
+                if normalizer(item) != item:
+                    return False
+            except Exception:
+                return False
+    return True
+
+
 def initial_ledger_state(expected_ledger_obj, ledger_by_id=None):
     return {
+        "track_id": expected_ledger_obj["track_id"],
+        "title": expected_ledger_obj.get("title"),
         "status": expected_ledger_obj["status"],
         "focus": copy.deepcopy(expected_ledger_obj.get("current_focus")),
         "decisions": {
@@ -1138,6 +1164,11 @@ def initial_ledger_state(expected_ledger_obj, ledger_by_id=None):
         "pause_record": copy.deepcopy(expected_ledger_obj.get("pause")),
         "last_pause_record": copy.deepcopy(expected_ledger_obj.get("last_pause")),
         "last_pause_from_event": False,
+        "has_claimed_files": "claimed_files" in expected_ledger_obj,
+        "claimed_files": list(expected_ledger_obj.get("claimed_files") or []),
+        "has_worktree": "worktree" in expected_ledger_obj,
+        "worktree": copy.deepcopy(expected_ledger_obj.get("worktree")),
+        "worktree_base_ref_exact": True,
         "closeout": copy.deepcopy(expected_ledger_obj.get("closeout")),
     }
 
@@ -1179,13 +1210,21 @@ def apply_suffix_event_to_state(event, state, api=None):
     compacted_ids = state["compacted_ids"]
 
     if action == "focus_started":
-        if status != "active" or set(data) != {"domain", "cadence"}:
+        if status != "active" or set(data) not in ({"domain", "cadence"}, {"domain", "cadence", "claimed_files"}):
             return False
         domain = data["domain"]
         cadence = data["cadence"]
         if (not isinstance(domain, str) or not domain.strip()
                 or not isinstance(cadence, str) or cadence not in {"sequential", "frontier-batch"}):
             return False
+        if "claimed_files" in data:
+            claimed_files = data["claimed_files"]
+            if not _valid_claimed_files(claimed_files, api=api):
+                return False
+            if not set(state["claimed_files"]).issubset(set(claimed_files)):
+                return False
+            state["has_claimed_files"] = True
+            state["claimed_files"] = list(claimed_files)
         state["focus"] = {"domain": domain.strip(), "cadence": cadence, "confirmed": False, "status": "grilling"}
     elif action == "shared_understanding_confirmed":
         if status != "active" or focus is None or set(data) != {"summary"}:
@@ -1451,7 +1490,9 @@ def apply_suffix_event_to_state(event, state, api=None):
             focus["status"] = "inspected"
         state["recommendation"] = copy.deepcopy(data)
     elif action == "track_paused":
-        if status != "active" or set(data) != {"reason", "next_safe_action", "artifact_refs", "paused_at"}:
+        legacy_pause_keys = {"reason", "next_safe_action", "artifact_refs", "paused_at"}
+        worktree_pause_keys = legacy_pause_keys | {"worktree_path", "worktree_branch", "pr_ref", "base_ref"}
+        if status != "active" or set(data) not in (legacy_pause_keys, worktree_pause_keys):
             return False
         if (not isinstance(data["reason"], str) or not data["reason"].strip()
                 or not isinstance(data["next_safe_action"], str) or not data["next_safe_action"].strip()
@@ -1463,14 +1504,95 @@ def apply_suffix_event_to_state(event, state, api=None):
             dt.datetime.fromisoformat(data["paused_at"])
         except ValueError:
             return False
+        if "worktree_path" in data:
+            if (not isinstance(data["worktree_path"], str) or not data["worktree_path"].strip()
+                    or not _optional_nonempty_str(data["worktree_branch"])
+                    or not _optional_nonempty_str(data["pr_ref"])
+                    or not _optional_nonempty_str(data["base_ref"])):
+                return False
+            state["has_worktree"] = True
+            state["worktree"] = {
+                "path": data["worktree_path"],
+                "branch": data["worktree_branch"],
+                "base_ref": data["base_ref"],
+            }
+            state["worktree_base_ref_exact"] = True
         state["status"] = "paused"
         state["pause_record"] = copy.deepcopy(data)
     elif action == "track_resumed":
-        if status != "paused" or set(data) != {"activation"}:
+        if status != "paused" or set(data) not in ({"activation"}, {"activation", "resume"}):
             return False
         activation = data["activation"]
         if not isinstance(activation, str) or activation not in {"implicit", "$grilltrack"}:
             return False
+        if "resume" in data:
+            resume = data["resume"]
+            expected_resume_keys = {
+                "track_id",
+                "track_title",
+                "recorded_worktree",
+                "recorded_branch",
+                "recorded_pr_ref",
+                "recorded_base_ref",
+                "next_safe_action",
+                "current_worktree",
+                "current_branch",
+                "worktree_matches_recorded",
+                "branch_matches_recorded",
+            }
+            if not isinstance(resume, dict) or set(resume) != expected_resume_keys:
+                return False
+            pause_rec = state["pause_record"] if isinstance(state["pause_record"], dict) else {}
+            wt_obj = state["worktree"] if isinstance(state["worktree"], dict) else {}
+            expected_recorded_worktree = pause_rec.get("worktree_path") or wt_obj.get("path")
+            expected_recorded_branch = pause_rec.get("worktree_branch", wt_obj.get("branch"))
+            expected_recorded_pr = pause_rec.get("pr_ref")
+            expected_next_action = pause_rec.get("next_safe_action")
+            if (resume["track_id"] != state["track_id"]
+                    or resume["track_title"] != state["title"]
+                    or resume["recorded_worktree"] != expected_recorded_worktree
+                    or resume["recorded_branch"] != expected_recorded_branch
+                    or resume["recorded_pr_ref"] != expected_recorded_pr
+                    or resume["next_safe_action"] != expected_next_action):
+                return False
+            pause_base = pause_rec.get("base_ref")
+            if pause_base is not None:
+                if resume["recorded_base_ref"] != pause_base:
+                    return False
+                recorded_base = pause_base
+            elif state["worktree_base_ref_exact"]:
+                expected_recorded_base = wt_obj.get("base_ref")
+                if resume["recorded_base_ref"] != expected_recorded_base:
+                    return False
+                recorded_base = expected_recorded_base
+            else:
+                if not _optional_nonempty_str(resume["recorded_base_ref"]):
+                    return False
+                recorded_base = resume["recorded_base_ref"]
+            current_worktree = resume["current_worktree"]
+            current_branch = resume["current_branch"]
+            if (not isinstance(current_worktree, str) or not current_worktree.strip()
+                    or not _optional_nonempty_str(current_branch)):
+                return False
+            if (not isinstance(resume["worktree_matches_recorded"], bool)
+                    or not isinstance(resume["branch_matches_recorded"], bool)):
+                return False
+            if (expected_recorded_worktree is None or expected_recorded_worktree == current_worktree) and not resume["worktree_matches_recorded"]:
+                return False
+            expected_branch_matches = (
+                expected_recorded_branch is None
+                or current_branch is None
+                or str(expected_recorded_branch) == str(current_branch)
+            )
+            if resume["branch_matches_recorded"] is not expected_branch_matches:
+                return False
+            state["has_worktree"] = True
+            state["worktree"] = {
+                "path": current_worktree,
+                "branch": current_branch,
+                "base_ref": recorded_base,
+            }
+            state["worktree_base_ref_exact"] = recorded_base is not None
         state["status"] = "active"
         state["last_pause_record"] = copy.deepcopy(state["pause_record"])
         state["last_pause_from_event"] = True
@@ -1666,6 +1788,28 @@ def verify_ledger_matches_state(ledger, expected_ledger_obj, plan, state, *, fix
     elif actual_last_pause != state["last_pause_record"]:
         return False
     if ledger.get("closeout") != state["closeout"]:
+        return False
+    if state["has_claimed_files"]:
+        if "claimed_files" not in ledger or ledger.get("claimed_files") != state["claimed_files"]:
+            return False
+    elif "claimed_files" in ledger:
+        return False
+    if state["has_worktree"]:
+        if "worktree" not in ledger:
+            return False
+        actual_worktree = ledger.get("worktree")
+        expected_worktree = state["worktree"]
+        if state["worktree_base_ref_exact"]:
+            if actual_worktree != expected_worktree:
+                return False
+        else:
+            if (not isinstance(actual_worktree, dict)
+                    or set(actual_worktree) != {"path", "branch", "base_ref"}
+                    or actual_worktree.get("path") != expected_worktree.get("path")
+                    or actual_worktree.get("branch") != expected_worktree.get("branch")
+                    or not _optional_nonempty_str(actual_worktree.get("base_ref"))):
+                return False
+    elif "worktree" in ledger:
         return False
     return True
 
