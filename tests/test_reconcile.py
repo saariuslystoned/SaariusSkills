@@ -2433,6 +2433,117 @@ class CommitSerializationTests(unittest.TestCase):
         finally:
             extra.tearDown()
 
+    def test_replay_accepts_worktree_metadata_and_rejects_claimed_or_worktree_tamper(self):
+        _, reconcile = retention_modules()
+        case = self.case
+        plan = case.plan()
+        applied = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        state = case.project / ".grilltrack"
+
+        # Repeated focus with --target-file accumulates claimed_files and replays cleanly.
+        self.assertEqual(
+            case.cli("focus", "--domain", "auth", "--cadence", "sequential", "--target-file", "src/auth.py").returncode,
+            0,
+        )
+        after_first_focus_events = (state / "events.jsonl").read_bytes()
+        self.assertEqual(
+            case.cli("focus", "--domain", "billing", "--cadence", "sequential", "--target-file", "src/billing.py").returncode,
+            0,
+        )
+        focus_replay = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(focus_replay.returncode, 0, focus_replay.stderr)
+        self.assertTrue(json.loads(focus_replay.stdout)["already_applied"])
+
+        good_focus_ledger = json.loads((state / "ledger.json").read_text())
+        good_focus_events = (state / "events.jsonl").read_bytes()
+        self.assertEqual(good_focus_ledger["claimed_files"], ["src/auth.py", "src/billing.py"])
+
+        # Tampering with ledger claimed_files or injecting an unrecorded worktree is refused.
+        for mutate in (
+            lambda d: d.__setitem__("claimed_files", ["src/auth.py"]),
+            lambda d: d.__setitem__("claimed_files", ["src/auth.py", "src/billing.py", "src/forged.py"]),
+            lambda d: d.pop("claimed_files"),
+            lambda d: d.__setitem__("worktree", {"path": "/forged", "branch": "main", "base_ref": "origin/main"}),
+        ):
+            tampered = copy.deepcopy(good_focus_ledger)
+            mutate(tampered)
+            (state / "ledger.json").write_bytes(reconcile.encoded(tampered))
+            self.assertEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 2)
+        (state / "ledger.json").write_bytes(reconcile.encoded(good_focus_ledger))
+
+        # Forged focus_started events with invalid or shrinking claimed_files are refused without TypeError.
+        for bad_claims in (["src/billing.py"], ["../escape.py"], "src/auth.py", [123]):
+            bad_focus_event = (json.dumps({
+                "action": "focus_started",
+                "at": NOW,
+                "data": {"cadence": "sequential", "claimed_files": bad_claims, "domain": "billing"},
+                "event_id": "bad-claims-1",
+            }, sort_keys=True) + "\n").encode()
+            (state / "events.jsonl").write_bytes(after_first_focus_events + bad_focus_event)
+            refused = case.reconcile("--apply", plan["plan_id"])
+            self.assertEqual(refused.returncode, 2)
+            self.assertNotIn("TypeError", refused.stderr)
+        (state / "events.jsonl").write_bytes(good_focus_events)
+
+        # Pause with worktree/PR/base metadata replays cleanly and rejects ledger worktree tamper.
+        self.assertEqual(
+            case.cli(
+                "pause",
+                "--reason", "handoff",
+                "--next-safe-action", "resume after CI",
+                "--pr-ref", "PR#99",
+                "--base-ref", "origin/main",
+            ).returncode,
+            0,
+        )
+        paused_replay = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(paused_replay.returncode, 0, paused_replay.stderr)
+        self.assertTrue(json.loads(paused_replay.stdout)["already_applied"])
+
+        good_paused_ledger = json.loads((state / "ledger.json").read_text())
+        good_paused_events = (state / "events.jsonl").read_bytes()
+        for field, value in (("path", "/forged/worktree"), ("branch", "forged-branch"), ("base_ref", "origin/other")):
+            tampered = copy.deepcopy(good_paused_ledger)
+            tampered["worktree"][field] = value
+            (state / "ledger.json").write_bytes(reconcile.encoded(tampered))
+            self.assertEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 2)
+        (state / "ledger.json").write_bytes(reconcile.encoded(good_paused_ledger))
+
+        # Resume replays cleanly and rejects tampered worktree or forged resume payload shapes.
+        self.assertEqual(case.cli("resume").returncode, 0)
+        resumed_replay = case.reconcile("--apply", plan["plan_id"])
+        self.assertEqual(resumed_replay.returncode, 0, resumed_replay.stderr)
+        self.assertTrue(json.loads(resumed_replay.stdout)["already_applied"])
+
+        good_resumed_ledger = json.loads((state / "ledger.json").read_text())
+        good_resumed_events = (state / "events.jsonl").read_bytes()
+        tampered_wt = copy.deepcopy(good_resumed_ledger)
+        tampered_wt["worktree"]["base_ref"] = "origin/forged"
+        (state / "ledger.json").write_bytes(reconcile.encoded(tampered_wt))
+        self.assertEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 2)
+        (state / "ledger.json").write_bytes(reconcile.encoded(good_resumed_ledger))
+
+        real_resume_event = json.loads(good_resumed_events[len(good_paused_events):].splitlines()[0])
+        for bad_resume_data in (
+            {"activation": "implicit", "resume": []},
+            {"activation": "implicit", "resume": {**real_resume_event["data"]["resume"], "track_id": "foreign-track"}},
+            {"activation": "implicit", "resume": {**real_resume_event["data"]["resume"], "recorded_pr_ref": "PR#999"}},
+            {"activation": "implicit", "resume": {**real_resume_event["data"]["resume"], "branch_matches_recorded": "yes"}},
+        ):
+            bad_ev = (json.dumps({
+                "action": "track_resumed",
+                "at": NOW,
+                "data": bad_resume_data,
+                "event_id": "bad-resume-wt-1",
+            }, sort_keys=True) + "\n").encode()
+            (state / "events.jsonl").write_bytes(good_paused_events + bad_ev)
+            refused = case.reconcile("--apply", plan["plan_id"])
+            self.assertEqual(refused.returncode, 2)
+            self.assertNotIn("TypeError", refused.stderr)
+        (state / "events.jsonl").write_bytes(good_resumed_events)
+        self.assertEqual(case.reconcile("--apply", plan["plan_id"]).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
