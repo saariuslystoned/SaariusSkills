@@ -37,9 +37,14 @@ Read:
   only a human may perform.
 - [references/grill-frontend/README.md](references/grill-frontend/README.md)
   only when the focused grill is visual or frontend-specific.
+- [references/state-machine-verification.md](references/state-machine-verification.md)
+  only when the focused grill introduces or changes a state machine (money,
+  holds, retries, webhooks, async cursors, or hard per-request call caps).
 
 Load only the frontend module named by its router. Do not load the frontend pack
-for CLI, API, document, device, or other non-frontend cycles.
+for CLI, API, document, device, or other non-frontend cycles. Do not load the
+state-machine verification guide for visual, copy, document, or plain CRUD
+cycles.
 
 ## Run one complete cycle
 
@@ -59,11 +64,15 @@ for CLI, API, document, device, or other non-frontend cycles.
    temporal deferrals masquerading as permanent prohibitions, or bundled
    compound overlocks. Preserve dependencies and cumulative context.
 6. Summarize the focused grill and wait for explicit shared-understanding
-   confirmation before implementation.
+   confirmation before implementation. When the lock introduces or changes a
+   state machine or hard call-budget boundary, run the local design-time check
+   in [references/state-machine-verification.md](references/state-machine-verification.md)
+   before coding.
 7. Implement only the confirmed, bounded domain in the real project.
 8. Verify behavior and fit beside earlier accepted decisions. Disclose a
    fidelity gap and improve the renderer or stop; do not present a misleading
-   mock as proof.
+   mock as proof. Mirror any locked state-machine invariants as CI-efficient
+   property tests per [references/state-machine-verification.md](references/state-machine-verification.md).
 9. When the cycle changed the project, review the verified result separately
    against repository standards and the confirmed source intent. Bind the
    review to an immutable source identity, classify its findings, and route
@@ -100,12 +109,20 @@ Run the standard-library ledger CLI from this skill directory:
 
 ```bash
 python3 scripts/grilltrack_ledger.py --project <project-root> init \
-  --title "<track title>" --output summary
+  --title "<track title>" --target-file <src/file.ts> --output summary
 python3 scripts/grilltrack_ledger.py --project <project-root> new \
   --title "<next track title>" --output summary
 python3 scripts/grilltrack_ledger.py --project <project-root> show
+python3 scripts/grilltrack_ledger.py --project <project-root> status
 python3 scripts/grilltrack_ledger.py --project <project-root> validate
 ```
+
+Declare owned files with repeatable `--target-file` on `init`, `new`, and
+`focus`. `status` shows the current track plus sibling worktree tracks and
+flags same-file overlaps. Pause records worktree/branch/PR/base metadata for
+bounce-back; `resume --output summary` reports the recorded track, worktree,
+branch, PR ref, next safe action, and whether the caller is in the recorded
+worktree/branch.
 
 Prefer `--output summary` for ordinary agent lifecycle transitions: it emits a bounded
 JSON receipt containing current track/decision status, update time, and the
@@ -116,7 +133,38 @@ the selector.
 
 Use `new` after a closed track. It preserves the prior ledger and event log
 under `.grilltrack/archive/<track-id>/`, links the successor, and starts clean
-active state. Never overwrite or delete a closed track to continue.
+active state. Never overwrite or delete a closed track to continue. `new`
+fails closed when the current worktree already has an `active` or `paused`
+track: resume the paused track, close only when done, or create a separate
+isolated worktree for a concurrent track. It never archives or overwrites a
+paused predecessor.
+
+## Run concurrent tracks across isolated worktrees
+
+- **Unit of isolation:** one `active`/`paused` track per checkout/worktree.
+  Concurrent cycles run only in separate isolated Git worktrees/branches
+  created from the intended base (`origin/main`, or an explicitly named
+  stacked PR branch passed as `--base-ref`). Never commit directly to
+  `main` as the concurrency model and never use a global ledger; the ledger
+  stays project-local at `.grilltrack/ledger.json`.
+- **Pause is the bounce-back primitive.** `pause` records the reason, next
+  safe action, plus worktree path, branch, PR ref, and base ref in the ledger
+  (never chat-only) and leaves the track `paused`. `close` remains immutable
+  and is never used for bounce-back. `resume` restores the same track and
+  reports the recorded track ID, worktree, branch, PR ref, and next safe
+  action, flagging when the caller is in a different worktree/branch.
+- **Same-file overlap guard:** declare `--target-file` claims on `init`,
+  `new`, and `focus`. `status` discovers sibling worktrees via
+  `git worktree list --porcelain` and reads each sibling
+  `.grilltrack/ledger.json` read-only. Claiming a file owned by an
+  `active`/`paused` sibling fails closed; `status` reports the overlap with
+  file, sibling track, worktree, branch, and status.
+- **Hygiene:** keep `.grilltrack/ledger.json`, `events.jsonl`, `archive/`,
+  and curated `proof/` committed on the track's own branch/PR; only
+  `.grilltrack/work/` is ignored. Never set `assume-unchanged` or
+  `skip-worktree` on the ledger: it would hide pause/close from `git status`
+  and leave other sessions reading a stale track. Review proof is bound to
+  an immutable source identity, never a mutable branch name.
 
 For divergent tracks in the same Git repository, use the explicit plan/apply
 workflow in [references/reconciliation.md](references/reconciliation.md). It

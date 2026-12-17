@@ -1,11 +1,6 @@
-# Acknowledgement
-
-Coordination patterns acknowledge Vincent Koc’s dotskills factory model and worker contract.
-No dotskills runtime or host policy is bundled.
-
 MIT License
 
-Copyright (c) 2026 Vincent Koc
+Copyright (c) 2026 Bobby Bones
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

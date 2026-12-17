@@ -19,6 +19,20 @@ Read these corrections before copying examples from that pin:
   stays with the authorized human.
   Updates without revisions write live; require revision capability plus `_rev`
   (`references/content-ownership.md`).
+- Cold D1 auto-migration budget (`building-emdash-site`): upstream's
+  `configuration.md` states migrations run automatically on first request, but
+  EmDash's `40+` core migrations exhaust Cloudflare Workers' per-request D1
+  subrequest budget (typically stalling around migration `039`) on a fresh
+  remote database. Initialize remote D1 schema and seeds out-of-band via
+  `wrangler d1 execute --remote` before live traffic
+  (`references/cloudflare-hosting.md`).
+- Plugin loopback fetch and Workers bundling (`creating-plugins`):
+  `ctx.http.fetch` blocks loopback and private IPs (`127.0.0.1`, `localhost`,
+  `[::1]`). Native plugins reaching trusted local loopback gateways/tunnels or
+  server-pinned `PLAYGROUND_*` upstreams must use `globalThis.fetch` while
+  keeping `ctx.http.fetch` SSRF checks on user-supplied URLs, and must expose a
+  `workerd`-clean `./native` export without static `ws` or `node:tls` imports
+  (`references/plugin-surfaces.md`).
 - Route handlers: sandboxed handlers require `async (routeCtx, ctx)` with input
   from `routeCtx.input` and storage from `ctx.kv`/`ctx.storage`. Native handlers
   receive one combined context `async (ctx)` reading `ctx.input` and `ctx.storage`
@@ -26,17 +40,6 @@ Read these corrections before copying examples from that pin:
 - Email deliver hook: `email:deliver` requires configured verified sender `from`,
   verifies HTTP `response.ok`, and throws sanitized errors without leaking body,
   tokens, or addresses (`references/plugin-surfaces.md`).
-- Media Library vs. `public/` assets (`building-emdash-site`, `emdash-cli`):
-  files placed only in `public/` never appear in `/_emdash/admin` Media Library.
-  Declare editable website imagery as `"type": "image"` (with optional
-  `darkVariant`), seed via `$media` in `seed/seed.json` (or upload via
-  `npx emdash media upload` and attach `{ id, alt }`), render with `<Image />`
-  from `"emdash/ui"`, and allow anonymous `GET`/`HEAD` reads on
-  `/_emdash/api/media/file/<safe-key>` in any outer `/_emdash/*` middleware
-  gate (including for `getSiteSettings()` `logo`/`favicon` URLs). Keep runtime
-  3D `.glb` geometry in `public/models/...` paired with a Media Library `.webp`
-  fallback poster that stays visible until `onModelLoaded` mounts the mesh
-  (`references/content-ownership.md`, `references/cloudflare-hosting.md`).
 
 ## Establish the slice
 
@@ -61,10 +64,11 @@ Read these corrections before copying examples from that pin:
 | Need | Implementation direction | Evidence required |
 | --- | --- | --- |
 | Registry-installed admin feature | Sandboxed plugin with Block Kit UI | Actual packaged install, configured runner, user action and durable result |
+| Zero-login multi-visitor Playground | `@emdash-cms/cloudflare` `playgroundDatabase` (`EmDashPreviewDB` SQLite Durable Object per visitor), `session: { driver: "memory" }`, Turnstile + Rate Limiter admission before upstream middleware on every request (including `POST /_playground/init` and ordinary `GET` routes), `noindex`, and `~56px` bottom pill clearance | Isolated visitor writes across public routes and `/_emdash/admin`, stale-cookie auto-recovery, server-side `env` secret isolation (`PLAYGROUND_LOCK=1`), and unoccluded bottom composers |
 | Native admin integration | Supported React or Block Kit extension; Kumo and Lingui for native React | Real host navigation, authorization, form/error behavior and locale/layout proof |
-| Editable public pages | Upstream content/page blocks plus site rendering; declare content and Media Library ownership (`type: "image"` + `$media` in seed rather than unexplained static `public/` images); normally the CMS owns content/media and the repository owns structure/runtime code assets (e.g., `public/models/*.glb`) | Editor save/publish and the public page; Media Library items visible in `/_emdash/admin` and served on the public route; the live content-source marker; the mirrored record when configured |
+| Editable public pages | Upstream content/page blocks plus site rendering; declare content ownership; normally the CMS owns content and the repository owns structure | Editor save/publish and the public page; the live content-source marker; the mirrored record when configured |
 | Connected service | Server-owned identity, scoped authorization and transport | Actual installed-plugin request and service result; fixtures labeled separately |
-| Cloudflare-hosted site | Version-matched Workers adapter, explicit content/media initialization and chosen auth mode (allowing anonymous `GET`/`HEAD` on `/_emdash/api/media/file/<key>` when serving Media Library assets) | Fresh-database smoke, protected admin, intended public routes, public media delivery and published CMS content |
+| Cloudflare-hosted site | Version-matched Workers adapter, explicit content initialization and chosen auth mode | Fresh-database smoke, protected admin, intended public routes and published CMS content |
 
 For commerce, read [URLs and commerce](references/urls-and-commerce.md).
 Agree on the [verification scope](references/verification.md) before deployment.
@@ -92,8 +96,8 @@ Read only the references needed for the slice:
   menus, first setup, Access machine identities, troubleshooting, cutover,
   and migrated-domain links.
 - [Site verification](references/verification.md): feature map and crawl
-  contract, environment-specific expectations, the deploy gate, and credential
-  handling.
+  contract, Media Library and Commerce media mapping gate, environment-specific
+  expectations, the deploy gate, and credential handling.
 - [URLs and commerce](references/urls-and-commerce.md): EmDash URL constraints,
   SEO canonicals, product identity/data, feeds, policies, redirects, and
   channel compliance.
