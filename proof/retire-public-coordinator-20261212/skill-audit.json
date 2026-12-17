@@ -1,0 +1,19 @@
+{
+  "command": "python3 skills/smoky-skill-cleaner/scripts/audit-skills --root skills --json",
+  "skill_count": 37,
+  "duplicate_names": {},
+  "issue_counts": {
+    "body-pressure": 20,
+    "description-pressure": 13,
+    "frontmatter-needs-validator": 2,
+    "missing-openai-yaml": 7,
+    "missing-reference": 1
+  },
+  "existing_packaging_gap": {
+    "skill": "dinkus-sweep",
+    "reference": "references/sweep-protocol.md",
+    "disposition": "unchanged source outside this retirement; no new missing references introduced"
+  },
+  "native_yaml_validation": "not-performed",
+  "note": "Sanitized summary; local absolute paths omitted. Full unit and packaging suites pass separately."
+}

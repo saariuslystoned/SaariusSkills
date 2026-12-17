@@ -18,8 +18,11 @@ successful transition silently authorizes the next transition.
   confirmation. After confirmation, mutate only the bounded local domain the
   user confirmed.
 - **Mutation owner:** Preserve the repository's active mutation owner,
-  branch/worktree, and concurrency rules. GrillTrack does not create a second
-  writer or hand mutation authority to a reviewer.
+  branch/worktree, and concurrency rules. One `active`/`paused` track per
+  worktree; concurrent cycles run only in separate isolated worktrees/branches
+  from the intended base (`origin/main` or a named stacked PR branch). GrillTrack
+  does not create a second writer in one checkout or hand mutation authority to a
+  reviewer. `pause`/`resume` is the bounce-back; `close` is immutable.
 - **Context cost:** Prefer one complete cycle in a sharp context. At a phase
   boundary, externalize state before context pressure makes the agent
   rediscover or flatten decisions.
@@ -59,9 +62,9 @@ authority.
 
 ## Context boundaries
 
-Treat compaction, a fresh session, a new harness, a new directory, or a new
-owner as a context boundary. Cross it with durable artifacts, never assumed chat
-memory.
+Treat compaction, a fresh session, a new harness, a new directory/worktree,
+or a new owner as a context boundary. Cross it with durable artifacts, never
+assumed chat memory.
 
 At a phase boundary:
 
@@ -70,8 +73,12 @@ At a phase boundary:
 2. Otherwise update and validate the ledger, persist the exact source-linked
    inputs and outputs, and record the next safe action.
 3. Use `pause` when work will stop or another owner/harness must resume it.
+   The pause artifact records worktree/branch/PR/base plus the next safe
+   action; the ledger stays `paused`, not `closed`.
 4. In the new context, read the ledger first and load only the referenced
-   artifacts needed for the current frontier.
+   artifacts needed for the current frontier. When resuming, confirm the
+   recorded worktree/branch matches the caller and run `status` to see sibling
+   tracks and same-file overlaps before claiming new target files.
 
 Context pressure is evidence, not a universal token threshold. Warning signs
 include repeated rediscovery, compaction, growing dependency fan-out, many
