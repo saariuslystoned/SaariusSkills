@@ -851,7 +851,7 @@ function clawMech(st){
   put([[ACC[0], ACC[1], ACC[2]], [ACC[3], ACC[4], ACC[5]]], box(...ACC, coinIn ? matOf('#ffd46a') : matOf('#b9b2a0'), toneI, .8)
     + (facing([1,0,0]) ? shape(on(PX(ACC[3] + .05), rectUV(19.5, 73, 24.5, 75)), '#1d1a16', .5) : ''));
   const tube = [[W + 4, 26.5, 72.5], [W - 3, 34, 66], [W - 6, 46, 40], [W - 12, 58, CASH[5]]];
-  parts.push(...wireParts(tube, coinIn ? '#ffd46a' : '#cfd6d8', .9, false)); 
+  parts.push(...wireParts(tube, coinIn ? '#ffd46a' : '#cfd6d8', .9, false));
   put([[CASH[0], CASH[1], CASH[2]], [CASH[3], CASH[4], CASH[5]]], box(...CASH, GEARM, toneI, 1) + shape(on(PZ(CASH[5] + .05), ellUV(W - 12, 58, 1.8, 1.8, 14)), '#1d1a16', .6)
     + [[CASH[0] + 3, CASH[1] + 3], [CASH[3] - 3, CASH[1] + 3], [CASH[0] + 3, CASH[4] - 3], [CASH[3] - 3, CASH[4] - 3]].map(([x, y]) => fill(pd(on(PZ(CASH[5] + .05), ellUV(x, y, .5, .5, 8))), METAL.l)).join(''));
   // ---- main board on the back wall (behind the service door)

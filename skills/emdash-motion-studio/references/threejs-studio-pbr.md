@@ -1,19 +1,36 @@
 # Mode A2: Studio WebGL Three.js PBR & Procedural Binary `.glb` Engineering
 
-This reference captures the architecture and hard-won engineering guardrails for **Mode A2 (`assets/vendor/three.min.js` + `assets/vendor/GLTFLoader.js`)**, covering both full-stage hardware workflows (`assets/examples/dinkuskit-macbook-pbr.html`) and compact multi-canvas 3D icon/product stages (`assets/examples/dinkuskit-plugin-cubes-pbr.html`).
+Both `assets/examples/*pbr.html` templates load **Three.js r128 + GLTFLoader** as ordered classic scripts from jsDelivr (`three@0.128.0`). The builder preserves those URLs in HTML and Astro. No models, captures or third-party scripts ship with the skill. Use trusted project-hosted copies of the same release for offline or CSP-restricted sites. Keep their licenses with the project.
+
+## Supply assets before preview
+
+- `dinkuskit-macbook-pbr.html`: serve `public/models/macbook-pro.glb`. The rig expects a `screen` hinge and materials `matte` (display), `aluminium` and `blackmatte`. Adjust the node mapping, scale and camera for a different model. For the display sequence, place approved 1600px-wide WebP captures in `screens/` beside the GLB: `storefront`, `productBefore`, `productAdded`, `cart`, `stripe`, `orderConfirmed` (each with a `.webp` extension). Missing captures show an explicit placeholder. Match click coordinates to the captures and inspect every beat; a loaded mesh does not prove the screen content.
+- `dinkuskit-plugin-cubes-pbr.html`: serve `payments.glb`, `ship.glb`, `inventory.glb` and `commerce.glb` under `public/models/plugins/`. Use `{name}` in `--model-url` to preserve those four stems. A single literal URL uses the same mesh in all slots.
+
+From the skill directory, with the project's public directory served at the example origin:
+
+```sh
+python3 scripts/build.py assets/examples/dinkuskit-macbook-pbr.html Hero.astro --astro \
+  --three-url /vendor/three.min.js --loader-url /vendor/GLTFLoader.js \
+  --model-url /models/macbook-pro.glb
+
+python3 scripts/build.py assets/examples/dinkuskit-plugin-cubes-pbr.html cubes.html \
+  --model-url 'http://127.0.0.1:8080/models/plugins/{name}.glb'
+python3 scripts/verify_motion.py cubes.html --out-dir .grilltrack/proof/cubes
+```
+
+Serve root-relative builds over HTTP(S), not by double-clicking. `verify_motion.py` opens a scratch copy via `file://`: use absolute HTTP(S) URLs for its models and scripts, with CORS enabled for public test assets. The verifier waits for every `data-motion-model` stage to set `data-motion-ready="1"` after rendering. A missing model must fail proof.
 
 ---
 
-## 1. Dual-Delivery Binary glTF 2.0 (`.glb`) Pipeline & Paired CMS `.webp` Poster
+## 1. Binary glTF 2.0 (`.glb`) Pipeline & Paired CMS `.webp` Poster
 
 When building brand-faithful 3D product icons or hardware assemblies, avoid raw runtime primitive soup (`THREE.BoxGeometry` / `THREE.CylinderGeometry`), which creates internal z-fighting at corners and cannot express recessed cutouts or mitered architectural roofs. Instead, generate deterministic binary glTF 2.0 (`.glb`) assets in Python and pair each 3D stage with an EmDash Media Library `.webp` poster:
 
 1. **Deterministic Binary `.glb` Serializer**:
    - Pack embedded procedural PNG textures (`baseColorTexture`, `emissiveTexture`, `normalTexture`), `POSITION` / `NORMAL` / `TEXCOORD_0` float32 buffer views, and uint32 `SCALAR` triangle indices into a single self-contained `.glb` binary chunk.
    - Expose articulated parts as named top-level glTF nodes with local pivot `translation` origins (`card_assembly`, `stratum_bottom`, `stratum_middle`, `stratum_top`, `flap_left`, `flap_right`, `tape_back`, `tape_top`, `tape_front`).
-2. **Direct HTTP `.glb` Fetch + `file:`-Only Base64 Fallback**:
-   - Write `.glb` files to `public/models/...` for production HTTP/HTTPS serving (`new THREE.GLTFLoader().load(glbUrl, onLoad, undefined, onError)`) AND emit a deterministic base64 JS bundle (`assets/vendor/plugin-cubes-glb.js` setting `window.DINKUS_PLUGIN_CUBES_GLB_B64`) decoded via `new THREE.GLTFLoader().parse(arrayBuffer, '', onLoad)`.
-   - **Never load the multi-megabyte base64 JS bundle on live HTTP/HTTPS pages.** Gate `<script>` injection of `plugin-cubes-glb.js` strictly behind `if (window.location.protocol === 'file:' && !window.DINKUS_PLUGIN_CUBES_GLB_B64)`. Over `http:` and `https:`, fetch only the individual `public/models/.../*.glb` binaries (`338–863 KB` raw, `~120–280 KB` brotli) needed by the current page, while `scripts/verify_motion.py` still renders identically over `file://` in headless Chrome without `fetch()` CORS errors.
+2. **Load only the models needed by this page** with `new THREE.GLTFLoader().load(glbUrl, onModelLoaded, undefined, onModelError)`. Do not embed binaries in HTML, JS or Astro output.
 3. **Paired `.glb` 3D Stage + EmDash Media Library `.webp` Poster (`onModelLoaded` Progressive Reveal)**:
    - Upstream EmDash's `/_emdash/admin` Media Library (`EXTENSION_TO_MIME`, `GLOBAL_UPLOAD_ALLOWLIST`, and `/_emdash/api/media/file/[...key].ts` `SAFE_INLINE_TYPES`) is designed for editorial raster images (`image/webp`, `image/png`, `image/jpeg`, `image/avif`), video, audio, and PDFs; it serves non-allowlisted binary formats with `Content-Disposition: attachment`.
    - Therefore, keep 3D `.glb` geometry in `public/models/...` as a versioned code asset, and map its **2D `.webp` fallback poster** into the EmDash `/_emdash/admin` Media Library (`type: "image"`, seeded via `$media` in `seed/seed.json` and rendered via `<Image />` from `'emdash/ui'` or `/_emdash/api/media/file/<key>`).

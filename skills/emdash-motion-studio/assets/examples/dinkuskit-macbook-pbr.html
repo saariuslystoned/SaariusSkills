@@ -202,6 +202,16 @@
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
       cursor: pointer;
     }
+    #dk-hero-stage:not([data-motion-ready])::after {
+      content: '3D preview unavailable · supply ' attr(data-motion-model);
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      overflow-wrap: anywhere;
+      text-align: center;
+      z-index: 3;
+    }
     #dk-webgl-canvas {
       position: absolute;
       inset: 0;
@@ -337,7 +347,7 @@
         </div>
       </div>
 
-      <div id="dk-hero-stage" class="emdash-motion-stage" data-chrome="stage-only">
+      <div id="dk-hero-stage" class="emdash-motion-stage" data-chrome="stage-only" data-motion-model="/models/macbook-pro.glb">
         <canvas id="dk-webgl-canvas"></canvas>
         <svg id="fig" viewBox="0 0 1080 555" preserveAspectRatio="xMidYMid meet" aria-label="DinkusKit 3D MacBook Pro Studio HUD"></svg>
       </div>
@@ -363,23 +373,15 @@
     </section>
   </div>
 
-  <!-- Vendored Three.js r128 + GLTFLoader + 29,287-triangle MacBook Pro .glb + Live playground.dinkuskit.com Retina Captures -->
-  <script src="../vendor/three.min.js"></script>
-  <script>if (!window.THREE && document.readyState === 'loading') document.write('<script src="../../../skills/emdash-motion-studio/assets/vendor/three.min.js"><\/script>');</script>
-  <script>if (!window.THREE && document.readyState === 'loading') document.write('<script src="../../../../skills/emdash-motion-studio/assets/vendor/three.min.js"><\/script>');</script>
-  <script src="../vendor/GLTFLoader.js"></script>
-  <script>if (window.THREE && !window.THREE.GLTFLoader && document.readyState === 'loading') document.write('<script src="../../../skills/emdash-motion-studio/assets/vendor/GLTFLoader.js"><\/script>');</script>
-  <script>if (window.THREE && !window.THREE.GLTFLoader && document.readyState === 'loading') document.write('<script src="../../../../skills/emdash-motion-studio/assets/vendor/GLTFLoader.js"><\/script>');</script>
-  <script src="../vendor/macbook-pro-glb.js"></script>
-  <script>if (!window.SHAHDIN_MAC_GLB_B64 && document.readyState === 'loading') document.write('<script src="../../../skills/emdash-motion-studio/assets/vendor/macbook-pro-glb.js"><\/script>');</script>
-  <script>if (!window.SHAHDIN_MAC_GLB_B64 && document.readyState === 'loading') document.write('<script src="../../../../skills/emdash-motion-studio/assets/vendor/macbook-pro-glb.js"><\/script>');</script>
-  <script src="../vendor/playground-screens.js"></script>
-  <script>if (!window.DK_PLAYGROUND_SCREENS && document.readyState === 'loading') document.write('<script src="../../../skills/emdash-motion-studio/assets/vendor/playground-screens.js"><\/script>');</script>
-  <script>if (!window.DK_PLAYGROUND_SCREENS && document.readyState === 'loading') document.write('<script src="../../../../skills/emdash-motion-studio/assets/vendor/playground-screens.js"><\/script>');</script>
-
+  <script data-motion-runtime="three" src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+  <script data-motion-runtime="loader" src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
   <script>
-  // Engine marker for build.py compatibility: function mountChoreo(
   (() => {
+    const THREE = window.THREE;
+    if (!THREE || !THREE.GLTFLoader) {
+      document.documentElement.dataset.errors = 'missing-three-or-loader';
+      return;
+    }
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
     const clamp01 = v => clamp(v, 0, 1);
     const lerp = (a, b, t) => a + (b - a) * t;
@@ -533,27 +535,18 @@
     }
 
     const pgScreens = {};
-    let pgOnloadHook = null;
 
     function initPlaygroundScreens(onReady) {
-      pgOnloadHook = onReady;
-      const bundle = window.DK_PLAYGROUND_SCREENS;
-      if (!bundle || !bundle.screens) return;
-      Object.keys(bundle.screens).forEach(key => {
-        const item = bundle.screens[key];
+      const model = new URL(stageEl.dataset.motionModel, document.baseURI);
+      for (const key of ['storefront', 'productBefore', 'productAdded', 'cart', 'stripe', 'orderConfirmed']) {
         const img = new Image();
-        img.decoding = 'sync';
-        const entry = { img, w: item.w, h: item.h, ready: false };
-        pgScreens[key] = entry;
+        img.crossOrigin = 'anonymous';
         img.onload = () => {
-          entry.ready = true;
-          if (pgOnloadHook) pgOnloadHook();
+          pgScreens[key] = { img, h: img.naturalHeight };
+          onReady();
         };
-        img.src = item.src;
-        if (img.complete && img.naturalWidth > 0) {
-          entry.ready = true;
-        }
-      });
+        img.src = new URL(`screens/${key}.webp`, model).href;
+      }
     }
 
     function drawPlaygroundViewport(ctx, key, scrollY, alpha = 1.0) {
@@ -571,7 +564,7 @@
       ctx.fillStyle = key === 'stripe' ? '#ffffff' : '#f4f1e9';
       ctx.fillRect(0, viewY, viewW, viewH);
 
-      if (entry && entry.img && (entry.ready || (entry.img.complete && entry.img.naturalWidth > 0))) {
+      if (entry) {
         drew = true;
         if (key === 'stripe') {
           // Stripe desktop layout: sticky left Order Summary (x=0..792) + scrollable right Payment Form (x=792..1600)
@@ -978,7 +971,15 @@
         ctx.restore();
       }
 
-      surface.lastT = allReady ? t : -1;
+      if (!allReady) {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = '44px system-ui';
+        ctx.textAlign = 'center';
+        ctx.fillText('Project screen capture unavailable', W / 2, H / 2);
+      }
+      surface.lastT = t;
       texture.needsUpdate = true;
     }
 
@@ -1179,31 +1180,13 @@
     // Screen Canvas Texture (1600x1040)
     const screenSurface = createMacBookScreenSurface(renderer);
 
-    // Load the M-Series MacBook Pro .glb from window.SHAHDIN_MAC_GLB_B64
     let macHingeNode = null;
-    let macGlbReady = false;
-
-    function decodeBase64ToArrayBuffer(b64) {
-      const binStr = window.atob(b64);
-      const len = binStr.length;
-      const bytes = new Uint8Array(len);
-      for (let i = 0; i < len; i++) {
-        bytes[i] = binStr.charCodeAt(i);
-      }
-      return bytes.buffer;
-    }
 
     function loadMacBookGlb() {
-      if (!window.SHAHDIN_MAC_GLB_B64 || !window.THREE || !THREE.GLTFLoader) {
-        document.documentElement.setAttribute('data-errors', 'missing-glb-or-loader');
-        return;
-      }
-      const glbBuffer = decodeBase64ToArrayBuffer(window.SHAHDIN_MAC_GLB_B64);
       const loader = new THREE.GLTFLoader();
-      loader.parse(
-        glbBuffer,
-        '',
-        gltf => {
+      loader.load(
+        stageEl.dataset.motionModel,
+        function onModelLoaded(gltf) {
           const root = gltf.scene;
           // Rule 1: Scale & Ground Offset so rubber feet rest cleanly on y = 0
           const scale = 6.2 / 31.461;
@@ -1308,11 +1291,12 @@
           });
 
           scene.add(root);
-          macGlbReady = true;
           renderCurrentFrame();
+          stageEl.dataset.motionReady = '1';
         },
+        undefined,
         err => {
-          document.documentElement.setAttribute('data-errors', 'gltf-parse-error:' + String(err));
+          document.documentElement.setAttribute('data-errors', 'gltf-load-error:' + String(err));
         }
       );
     }

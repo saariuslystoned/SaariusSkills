@@ -204,9 +204,11 @@ class PackagingTests(unittest.TestCase):
         surface_skill = ROOT / "skills" / "emdash-surface-fx"
         self.assertTrue((skill / "SKILL.md").is_file())
         self.assertTrue((skill / "LICENSE").is_file())
-        self.assertTrue((skill / "assets" / "vendor" / "three.min.js").is_file())
-        self.assertTrue((skill / "assets" / "vendor" / "playground-screens.js").is_file())
-        self.assertIsNone(re.search(r"\bany\b", (skill / "assets" / "vendor" / "playground-screens.js").read_text(encoding="utf-8")))
+        self.assertFalse((skill / "assets/vendor").exists())
+        for asset in (skill / "assets").rglob("*"):
+            if asset.is_file():
+                self.assertLess(asset.stat().st_size, 250_000, str(asset))
+                self.assertNotEqual(asset.suffix, ".glb", str(asset))
         for eng in ("core.js", "multiplane.js", "choreo.js", "tactile-audio.js"):
             self.assertTrue((skill / "assets" / eng).is_file())
             self.assertIsNone(re.search(r"\bany\b", (skill / "assets" / eng).read_text(encoding="utf-8")))
@@ -271,12 +273,12 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("editorial lookbooks / magazine-style story pages", skill_text)
         self.assertIn("Mode A2 — Studio WebGL 3D PBR", skill_text)
         self.assertIn("Paired `.glb` 3D Stage + CMS `.webp` Poster (`onModelLoaded` Progressive Reveal)", skill_text)
-        self.assertIn("window.location.protocol === 'file:'", skill_text)
+        self.assertIn("--three-url", skill_text)
         self.assertIn("Never hand-draw a fake website UI with `ctx.fillRect`", skill_text)
 
         pbr_ref_text = (skill / "references" / "threejs-studio-pbr.md").read_text(encoding="utf-8")
         self.assertIn("Paired `.glb` 3D Stage + EmDash Media Library `.webp` Poster", pbr_ref_text)
-        self.assertIn("window.location.protocol === 'file:'", pbr_ref_text)
+        self.assertIn("--model-url", pbr_ref_text)
 
         ownership = (ROOT / "skills/emdash-sites/references/content-ownership.md").read_text(encoding="utf-8")
         self.assertIn("public/models/", ownership)
@@ -409,12 +411,20 @@ class PackagingTests(unittest.TestCase):
             fw_astro_body = out_fw_astro.read_text(encoding="utf-8")
             sfx_astro_body = out_sfx_astro.read_text(encoding="utf-8")
             pbr_html_body = out_pbr_html.read_text(encoding="utf-8")
-            cubes_src_body = (skill / "assets" / "examples" / "dinkuskit-plugin-cubes-pbr.html").read_text(encoding="utf-8")
             cubes_html_body = out_cubes_html.read_text(encoding="utf-8")
-            self.assertNotIn('<script src="../vendor/plugin-cubes-glb.js"></script>', cubes_src_body)
-            self.assertIn("window.location.protocol === 'file:'", cubes_src_body)
-            self.assertIn("loader.load(modelUrl, onModelLoaded, undefined, onModelError)", cubes_src_body)
-            self.assertIn("window.DINKUS_PLUGIN_CUBES_GLB_B64", cubes_html_body)
+            for page in (pbr_html_body, cubes_html_body):
+                self.assertLess(len(page.encode()), 250_000)
+                cdn = "https://cdn.jsdelivr.net/npm/three@0.128.0/"
+                three = page.index(cdn + "build/three.min.js")
+                loader = page.index(cdn + "examples/js/loaders/GLTFLoader.js")
+                self.assertLess(three, loader)
+                self.assertLess(loader, page.index("new THREE.GLTFLoader()"))
+                self.assertIn("loader.load(", page)
+                self.assertNotIn("../vendor/", page)
+                self.assertNotIn("_GLB_B64", page)
+                self.assertNotIn("loader.parse(", page)
+            self.assertIn('data-motion-model="/models/macbook-pro.glb"', pbr_html_body)
+            self.assertIn('data-motion-model="/models/plugins/commerce.glb"', cubes_html_body)
             self.assertIsNone(re.search(r"\bany\b", dk_astro_body))
             self.assertIsNone(re.search(r"\bany\b", sfx_astro_body))
             self.assertIn("function mountDitherShader(", sfx_astro_body)
@@ -434,10 +444,8 @@ class PackagingTests(unittest.TestCase):
             self.assertIn("function mountChoreo(", ch_astro_body)
             self.assertIn("function mountFigure(", dk_astro_body)
             self.assertIn("THREE.WebGLRenderer", (skill / "assets" / "examples" / "dinkuskit-macbook-pbr.html").read_text(encoding="utf-8"))
-            self.assertNotIn('<script src="../vendor/three.min.js"></script>', pbr_html_body)
-            self.assertNotIn('<script src="../vendor/playground-screens.js"></script>', pbr_html_body)
             self.assertIn("THREE.WebGLRenderer", pbr_html_body)
-            self.assertIn("window.DK_PLAYGROUND_SCREENS", pbr_html_body)
+            self.assertIn("screens/${key}.webp", pbr_html_body)
             self.assertIn("function createMicroFoley(", fw_html_body)
             self.assertIn("color-scheme: light;", fw_html_body)
             for cid in (
@@ -449,6 +457,49 @@ class PackagingTests(unittest.TestCase):
             ):
                 self.assertIn(cid, fw_html_body)
                 self.assertIn(cid, fw_astro_body)
+
+    def test_motion_studio_local_pbr_and_tactile_builds(self) -> None:
+        skill = ROOT / "skills/emdash-motion-studio"
+        build = [sys.executable, str(skill / "scripts/build.py")]
+        with tempfile.TemporaryDirectory() as tmp:
+            for example, names in (
+                ("macbook", ["macbook-pro"]),
+                ("plugin-cubes", ["payments", "ship", "inventory", "commerce"]),
+            ):
+                src = skill / f"assets/examples/dinkuskit-{example}-pbr.html"
+                for extension in ("html", "astro"):
+                    out = Path(tmp) / f"Stage.{extension}"
+                    subprocess.run([*build, src, out, "--strict-no-any",
+                                    "--three-url", "/lib/three.js", "--loader-url", "/lib/loader.js",
+                                    "--model-url", "/custom/{name}.glb?v=1&x=2"], check=True)
+                    page = out.read_text(encoding="utf-8")
+                    self.assertNotIn("cdn.jsdelivr.net", page)
+                    self.assertLess(page.index('src="/lib/three.js"'), page.index('src="/lib/loader.js"'))
+                    self.assertLess(page.index('src="/lib/loader.js"'), page.index("new THREE.WebGLRenderer"))
+                    if extension == "astro":
+                        self.assertEqual(page.count("<script is:inline data-motion-runtime="), 2)
+                    for name in names:
+                        self.assertIn(f'data-motion-model="/custom/{name}.glb?v=1&amp;x=2"', page)
+
+            src = Path(tmp) / "receipt.html"
+            src.write_text('<body><script src="tactile-audio.js"></script></body>', encoding="utf-8")
+            out = Path(tmp) / "Receipt.astro"
+            subprocess.run([*build, src, out, "--strict-no-any"], check=True)
+            page = out.read_text(encoding="utf-8")
+            for name in ("createMicroFoley", "mountReceipt", "mountFoilTicket", "mountRubberStamp"):
+                self.assertIn(f"function {name}(", page)
+
+    def test_motion_verifier_requires_all_webgl_stages_to_render(self) -> None:
+        import runpy
+
+        audit = runpy.run_path(str(ROOT / "skills/emdash-motion-studio/scripts/verify_motion.py"))["audit_dom"]
+        ready = '<div data-motion-model="/a.glb" data-motion-ready="1"><canvas></canvas></div>'
+        pending = '<div data-motion-model="/b.glb"></div>'
+        overlay = '<svg id="fig">' + '<rect/>' * 6 + '</svg>'
+        self.assertTrue(audit(ready)["passed"])
+        self.assertTrue(audit(overlay)["passed"])
+        self.assertFalse(audit(overlay + ready + pending)["passed"])
+        self.assertFalse(audit('<html data-errors="gltf-load-error">' + ready + '</html>')["passed"])
 
     def test_emdash_ci_deploy_resources_are_packaged(self) -> None:
         skill = ROOT / "skills" / "emdash-ci-deploy"

@@ -141,6 +141,15 @@
     .cube-stage:active {
       cursor: grabbing;
     }
+    .cube-stage:not([data-motion-ready])::after {
+      content: '3D preview unavailable · supply ' attr(data-motion-model);
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      overflow-wrap: anywhere;
+      text-align: center;
+    }
     .cube-stage canvas {
       width: 100% !important;
       height: 100% !important;
@@ -192,7 +201,7 @@
 
     <section class="grid" data-motion-root>
       <article class="cube-card" data-cube-card="Payments">
-        <div class="cube-stage" data-plugin-cube="Payments" data-plugin-model="/models/plugins/payments.glb" aria-label="DinkusKit Payments 3D cube"></div>
+        <div class="cube-stage" data-plugin-cube="Payments" data-motion-model="/models/plugins/payments.glb" aria-label="DinkusKit Payments 3D cube"></div>
         <div class="cube-meta">
           <span class="cube-name" style="color: var(--payments)">Payments</span>
           <span class="cube-tag">payments.glb</span>
@@ -201,7 +210,7 @@
       </article>
 
       <article class="cube-card" data-cube-card="Ship">
-        <div class="cube-stage" data-plugin-cube="Ship" data-plugin-model="/models/plugins/ship.glb" aria-label="DinkusKit Ship 3D cube"></div>
+        <div class="cube-stage" data-plugin-cube="Ship" data-motion-model="/models/plugins/ship.glb" aria-label="DinkusKit Ship 3D cube"></div>
         <div class="cube-meta">
           <span class="cube-name" style="color: var(--ship)">Ship</span>
           <span class="cube-tag">ship.glb</span>
@@ -210,7 +219,7 @@
       </article>
 
       <article class="cube-card" data-cube-card="Inventory">
-        <div class="cube-stage" data-plugin-cube="Inventory" data-plugin-model="/models/plugins/inventory.glb" aria-label="DinkusKit Inventory 3D cube"></div>
+        <div class="cube-stage" data-plugin-cube="Inventory" data-motion-model="/models/plugins/inventory.glb" aria-label="DinkusKit Inventory 3D cube"></div>
         <div class="cube-meta">
           <span class="cube-name" style="color: var(--inventory)">Inventory</span>
           <span class="cube-tag">inventory.glb</span>
@@ -219,7 +228,7 @@
       </article>
 
       <article class="cube-card" data-cube-card="Commerce">
-        <div class="cube-stage" data-plugin-cube="Commerce" data-plugin-model="/models/plugins/commerce.glb" aria-label="DinkusKit Commerce 3D cube"></div>
+        <div class="cube-stage" data-plugin-cube="Commerce" data-motion-model="/models/plugins/commerce.glb" aria-label="DinkusKit Commerce 3D cube"></div>
         <div class="cube-meta">
           <span class="cube-name" style="color: var(--commerce)">Commerce</span>
           <span class="cube-tag">commerce.glb</span>
@@ -228,24 +237,11 @@
       </article>
     </section>
 
-    <svg id="fig" viewBox="0 0 100 10" width="1" height="1" style="position:absolute;opacity:0;pointer-events:none" aria-hidden="true">
-      <g id="art">
-        <rect x="0" y="0" width="10" height="10" fill="#10b981" />
-        <rect x="12" y="0" width="10" height="10" fill="#38bdf8" />
-        <rect x="24" y="0" width="10" height="10" fill="#f59e0b" />
-        <rect x="36" y="0" width="10" height="10" fill="#f97316" />
-        <circle cx="55" cy="5" r="4" fill="#a855f7" />
-        <circle cx="67" cy="5" r="4" fill="#ecfdf5" />
-        <path d="M 75 2 L 85 8" stroke="#10b981" stroke-width="2" />
-      </g>
-    </svg>
   </div>
 
-  <script src="../vendor/three.min.js"></script>
-  <script src="../vendor/GLTFLoader.js"></script>
-  <!-- build.py inline-vendor: ../vendor/plugin-cubes-glb.js -->
+  <script data-motion-runtime="three" src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+  <script data-motion-runtime="loader" src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
   <script>
-    // Engine marker for build.py compatibility: function mountChoreo(
     (function () {
       const params = new URLSearchParams(window.location.search);
       if (params.has('vw')) {
@@ -258,7 +254,10 @@
       }
 
       const THREE = window.THREE;
-      if (!THREE || !THREE.GLTFLoader) return;
+      if (!THREE || !THREE.GLTFLoader) {
+        document.documentElement.dataset.errors = 'missing-three-or-loader';
+        return;
+      }
       const queryYaw = params.has('yaw') ? (parseFloat(params.get('yaw')) * Math.PI) / 180 : null;
       const queryT = params.has('t') ? parseFloat(params.get('t')) : null;
 
@@ -510,14 +509,6 @@
         });
       }
 
-      function decodeBase64GLB(b64) {
-        const bin = atob(b64);
-        const len = bin.length;
-        const bytes = new Uint8Array(len);
-        for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
-        return bytes.buffer;
-      }
-
       const ACCENT_COLORS = {
         Payments: 0x38bdf8,
         Ship: 0xf97316,
@@ -740,11 +731,9 @@
       }
 
       function mountAllCubes() {
-        const b64Map = window.DINKUS_PLUGIN_CUBES_GLB_B64 || {};
         document.querySelectorAll('[data-plugin-cube]').forEach(function (stage, idx) {
           const name = stage.getAttribute('data-plugin-cube') || 'Commerce';
-          const modelUrl = stage.getAttribute('data-plugin-model') || ('/models/plugins/' + String(name).toLowerCase() + '.glb');
-          const b64 = b64Map[name] || b64Map[String(name).toLowerCase()];
+          const modelUrl = stage.dataset.motionModel;
 
           const renderer = new THREE.WebGLRenderer({
             antialias: true,
@@ -880,6 +869,8 @@
             const simT = queryT !== null ? queryT * 6.0 + state.phaseOffset : state.phaseOffset;
             applyStateAtTime(state, simT, 0.016, false);
             renderer.render(scene, camera);
+            stage.dataset.motionReady = '1';
+            instances.push(state);
           }
           function onModelError(err) {
             window.removeEventListener('resize', resize);
@@ -887,11 +878,7 @@
             renderer.dispose();
             document.documentElement.setAttribute('data-errors', 'gltf-load-error:' + String(err));
           }
-          if (b64) {
-            loader.parse(decodeBase64GLB(b64), '', onModelLoaded, onModelError);
-          } else {
-            loader.load(modelUrl, onModelLoaded, undefined, onModelError);
-          }
+          loader.load(modelUrl, onModelLoaded, undefined, onModelError);
 
           stage.addEventListener('pointerdown', function (e) {
             state.dragging = true;
@@ -913,20 +900,10 @@
           function endDrag() { state.dragging = false; }
           stage.addEventListener('pointerup', endDrag);
           stage.addEventListener('pointercancel', endDrag);
-
-          instances.push(state);
         });
       }
 
-      if (window.location.protocol === 'file:' && !window.DINKUS_PLUGIN_CUBES_GLB_B64) {
-        const script = document.createElement('script');
-        script.src = '../vendor/plugin-cubes-glb.js';
-        script.onload = mountAllCubes;
-        script.onerror = mountAllCubes;
-        document.head.appendChild(script);
-      } else {
-        mountAllCubes();
-      }
+      mountAllCubes();
 
       const clock = new THREE.Clock();
       function animate() {

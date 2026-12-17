@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Build a self-contained HTML artifact or an EmDash Astro component (.astro).
+"""Build HTML or an EmDash Astro component. Mode A2 keeps runtime and model URLs external.
 
 Usage:
-  # 1. Standalone self-contained HTML page (Mode A, B, or C)
+  # 1. Standalone HTML page
   python3 build.py figure.html OUT.html [--chrome full|storefront|stage-only]
 
-  # 2. Zero-dependency EmDash Astro component (.astro)
+  # 2. EmDash Astro component (.astro)
   python3 build.py figure.html src/components/motion/HeroFigure.astro --astro [--chrome stage-only]
 """
 from __future__ import annotations
 
 import argparse
+import html
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -177,8 +177,30 @@ def _resolve_engine_path(eng: str) -> Path | None:
     return None
 
 
-def inline_engines(page: str, src_path: Path, inline_vendor: bool = False) -> tuple[str, list[str]]:
-    """Inline core.js, multiplane.js, choreo.js, tactile-audio.js, surface-fx, or vendor/three.min.js script tags."""
+# The two A2 examples are directly runnable HTML. Preserve their ordered classic
+# scripts in Astro and only rewrite explicitly marked asset URLs on request.
+PBR_SCRIPT = re.compile(r'<script data-motion-runtime="(three|loader)" src="[^"]+"></script>')
+PBR_MODEL = re.compile(r'data-motion-model="([^"]+)"')
+
+
+def configure_pbr(page: str, three: str | None, loader: str | None, model: str | None) -> str:
+    def script_tag(match: re.Match) -> str:
+        kind = match[1]
+        url = three if kind == "three" else loader
+        if not url:
+            return match[0]
+        return f'<script data-motion-runtime="{kind}" src="{html.escape(url)}"></script>'
+
+    def model_attr(match: re.Match) -> str:
+        url = model.replace("{name}", Path(match[1]).stem)
+        return f'data-motion-model="{html.escape(url)}"'
+
+    page = PBR_SCRIPT.sub(script_tag, page)
+    return PBR_MODEL.sub(model_attr, page) if model else page
+
+
+def inline_engines(page: str, src_path: Path) -> tuple[str, list[str]]:
+    """Inline the first-party engines, leaving Three.js and GLTFLoader external."""
     inlined: list[str] = []
     for eng in ENGINES:
         pattern = re.compile(
@@ -194,26 +216,8 @@ def inline_engines(page: str, src_path: Path, inline_vendor: bool = False) -> tu
             page = page[: match.start()] + "<script>\n" + eng_code + "\n</script>" + page[match.end() :]
             inlined.append(eng)
 
-    if inline_vendor:
-        for vendor_name in ("three.min.js", "GLTFLoader.js", "macbook-pro-glb.js", "playground-screens.js", "plugin-cubes-glb.js"):
-            vendor_pattern = re.compile(
-                rf'(?:<script\s+src=["\'][^"\']*{re.escape(vendor_name)}["\']\s*>\s*</script>|<!--\s*build\.py\s+inline-vendor:\s*[^-]*{re.escape(vendor_name)}\s*-->)',
-                re.IGNORECASE,
-            )
-            vendor_match = vendor_pattern.search(page)
-            if vendor_match:
-                vendor_path = ASSETS_DIR / "vendor" / vendor_name
-                if not vendor_path.is_file():
-                    sys.exit(f"error: vendor asset {vendor_name} not found for {src_path}")
-                vendor_code = vendor_path.read_text(encoding="utf-8")
-                page = (
-                    page[: vendor_match.start()]
-                    + "<script>\n"
-                    + vendor_code
-                    + "\n</script>"
-                    + page[vendor_match.end() :]
-                )
-                inlined.append(vendor_name)
+    if PBR_SCRIPT.search(page):
+        inlined.append("Three.js (external)")
 
     if not inlined:
         # Check if already inlined
@@ -225,7 +229,7 @@ def inline_engines(page: str, src_path: Path, inline_vendor: bool = False) -> tu
             ("dither.js", "function mountDitherShader("),
             ("viewport-pool.js", "function createViewportPool("),
             ("surface-micro.js", "function mountHoverTilt("),
-            ("three.min.js", "THREE.WebGLRenderer"),
+            ("Three.js (external)", "THREE.WebGLRenderer"),
         ):
             if marker in page:
                 inlined.append(eng)
@@ -279,7 +283,11 @@ def build_html(page: str, inlined: list[str], chrome: str | None) -> str:
 
 
 def build_astro(raw_page: str, src_path: Path, default_chrome: str, strict_no_any: bool = False) -> str:
-    page, inlined = inline_engines(raw_page, src_path, inline_vendor=False)
+    page, inlined = inline_engines(raw_page, src_path)
+    runtime_tags = "".join(
+        match[0].replace("<script ", "<script is:inline ", 1) + "\n"
+        for match in PBR_SCRIPT.finditer(page)
+    )
     body_markup = extract_body_markup(page)
     scripts = re.findall(r"<script(?:\s+[^>]*)?>(.*?)</script>", page, flags=re.DOTALL | re.IGNORECASE)
     styles = re.findall(r"<style(?:\s+[^>]*)?>(.*?)</style>", page, flags=re.DOTALL | re.IGNORECASE)
@@ -303,7 +311,7 @@ def build_astro(raw_page: str, src_path: Path, default_chrome: str, strict_no_an
 /**
  * Generated by emdash-motion-studio/scripts/build.py from {src_path.name}
  * Engine(s): {", ".join(inlined)}
- * Zero external runtime dependencies; binds automatically to EmDash src/styles/tokens.css (light-dark()).
+ * Binds automatically to EmDash src/styles/tokens.css (light-dark()).
  */
 export interface Props {{
   chrome?: 'storefront' | 'stage-only' | 'full';
@@ -356,7 +364,7 @@ const {{
   {combined_css}
 </style>
 
-<script is:inline>
+{runtime_tags}<script is:inline>
 (() => {{
   let cur = document.currentScript ? document.currentScript.previousElementSibling : null;
   while (cur && (!cur.hasAttribute || !cur.hasAttribute('data-motion-stage') || cur.hasAttribute('data-motion-mounted'))) {{
@@ -384,6 +392,9 @@ def main() -> None:
     parser.add_argument("src", help="Input .html file")
     parser.add_argument("out", help="Output .html or .astro file")
     parser.add_argument("--astro", action="store_true", help="Emit an EmDash Astro (.astro) component")
+    parser.add_argument("--three-url", help="A2 Three.js r128 classic script URL (default: jsDelivr)")
+    parser.add_argument("--loader-url", help="A2 GLTFLoader r128 classic script URL (default: jsDelivr)")
+    parser.add_argument("--model-url", help="A2 GLB URL; use {name} for the original model stem")
     parser.add_argument(
         "--strict-no-any",
         action="store_true",
@@ -399,7 +410,7 @@ def main() -> None:
 
     src_path = Path(args.src)
     out_path = Path(args.out)
-    raw_page = src_path.read_text(encoding="utf-8")
+    raw_page = configure_pbr(src_path.read_text(encoding="utf-8"), args.three_url, args.loader_url, args.model_url)
     is_astro = args.astro or out_path.suffix.lower() == ".astro"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -408,7 +419,7 @@ def main() -> None:
         astro_code = build_astro(raw_page, src_path, default_chrome, strict_no_any=args.strict_no_any)
         out_path.write_text(astro_code, encoding="utf-8")
     else:
-        page, inlined = inline_engines(raw_page, src_path, inline_vendor=True)
+        page, inlined = inline_engines(raw_page, src_path)
         built = build_html(page, inlined, args.chrome)
         if args.strict_no_any:
             built = sanitize_dinkuskit_astro(built, strict=True)

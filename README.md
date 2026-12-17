@@ -117,7 +117,7 @@ approval gates. [EmDash Motion Studio](skills/emdash-motion-studio/SKILL.md)
 runs a progressive GrillTrack animation workflow (starting with 5 start-to-finish
 stage frameworks before building and grilling one core piece at a time) across
 Mode A1 illustrated 3D isometric cutaways (Colorfigures), Mode A2 Studio WebGL
-3D PBR stages (`Three.js`), Mode B 3-layer multiplane occlusion stages with
+3D PBR stages ([external Three.js and project models](skills/emdash-motion-studio/references/threejs-studio-pbr.md)), Mode B 3-layer multiplane occlusion stages with
 Pigment Drift watercolor washes, Mode C choreographed timeline stages, and
 optional Mode D tactile foil/tear-off & Ephemera receipt/stamp passes that bind
 one-way to `tokens.css` and compile to `.astro` components or standalone HTML.

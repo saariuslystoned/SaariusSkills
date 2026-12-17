@@ -4,6 +4,7 @@ The main plugin includes the reusable portable skills below.
 
 | Skill | Responsibility |
 | --- | --- |
+| [`emdash-motion-studio`](../skills/emdash-motion-studio/SKILL.md) | Build and verify HTML and Astro motion stages. WebGL PBR uses external Three.js and project-supplied models. |
 | `smoky-skill-cleaner` | Read-only metadata, duplicate and reference checks |
 | `smoky-behavior-validator` | Independent observable behavior contracts and proof |
 | `smoky-cli-creator` | Command interface and output contracts |

@@ -135,14 +135,12 @@ License: MIT.
 - Copyright (c) 2026 April Zhu (Colorfigures: colour, hand-drawn style, 3D props, template, examples)
 - Copyright (c) 2026 April Zhu (iso-glow, on which Colorfigures is based)
 - Copyright (c) 2026 Tolga Cohce (iso-figure, on which iso-glow is based)
-- Copyright (c) 2010-2026 Three.js Authors (`skills/emdash-motion-studio/assets/vendor/three.min.js`)
+- Copyright (c) 2010-2026 Three.js Authors (external Three.js and GLTFLoader; not redistributed)
 - Inspired by and preserving attribution to Ryan's Anatomy (interactive cutaway mechanics & callout patterns)
 
 The full MIT license and copyright notices are preserved in
 `skills/emdash-motion-studio/LICENSE`. `emdash-motion-studio` adapts `core.js`
 and `build.py` for scoped container mounting, EmDash `tokens.css` (`light-dark()`)
 binding, storefront chrome modes, `.astro` component output, and deterministic
-`?t=` headless Chrome verification alongside Mode A2 (`three.min.js`), Mode B (`multiplane.js`), and
-Mode C (`choreo.js`).
-
-
+`?t=` headless Chrome verification alongside Mode A2 (external Three.js),
+Mode B (`multiplane.js`), and Mode C (`choreo.js`).

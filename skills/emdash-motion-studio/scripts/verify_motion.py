@@ -227,13 +227,19 @@ def audit_dom(dom_html: str, expected_width: int | None = None, inner_width: int
     if inner_width is not None and scroll_width is not None:
         overflow_x = scroll_width > inner_width + 2
 
-    passed = (not data_errors) and (len(nan_hits) == 0) and has_fig and (primitive_count > 5) and width_ok and (not overflow_x)
+    # A2 is WebGL: a static SVG overlay cannot prove that a model rendered.
+    stages = re.findall(r'<div\b[^>]*\bdata-motion-model="[^"]+"[^>]*>', dom_html, re.I)
+    ready = sum('data-motion-ready="1"' in tag for tag in stages)
+    geometry_ok = ready == len(stages) if stages else has_fig and primitive_count > 5
+    passed = not data_errors and not nan_hits and geometry_ok and width_ok and not overflow_x
     return {
         "passed": passed,
         "data_errors": data_errors,
         "nan_attribute_hits": nan_hits[:10],
         "svg_primitive_count": primitive_count,
         "has_fig_svg": has_fig,
+        "models_expected": len(stages),
+        "models_ready": ready,
         "inner_width": inner_width,
         "scroll_width": scroll_width,
         "width_ok": width_ok,
@@ -257,7 +263,6 @@ class _CdpSession:
                 "--no-default-browser-check",
                 "--disable-background-networking",
                 "--disable-gpu-sandbox",
-                "--allow-file-access-from-files",
                 f"--user-data-dir={self._prof_dir.name}",
                 "about:blank",
             ],
@@ -433,9 +438,16 @@ class _CdpSession:
         while time.monotonic() < deadline:
             res = self.call(
                 "Runtime.evaluate",
-                {"expression": "document.readyState", "returnByValue": True},
+                {
+                    "expression": (
+                        "document.readyState === 'complete' && "
+                        "(!!document.documentElement.dataset.errors || "
+                        "!document.querySelector('[data-motion-model]:not([data-motion-ready])'))"
+                    ),
+                    "returnByValue": True,
+                },
             )
-            if res.get("result", {}).get("value") == "complete":
+            if res.get("result", {}).get("value"):
                 break
             time.sleep(0.03)
         self.call(
@@ -719,17 +731,6 @@ def verify_target(
     else:
         shutil.copyfile(src_file, built_html)
 
-    built_text = built_html.read_text(encoding="utf-8")
-    three_vendor = (HERE.parent / "assets" / "vendor" / "three.min.js").resolve()
-    if re.search(r'<script\s+src=["\'][^"\']*three\.min\.js["\']', built_text, re.I) and three_vendor.is_file():
-        patched = re.sub(
-            r'<script\s+src=["\'][^"\']*three\.min\.js["\']\s*>\s*</script>',
-            f'<script src="file://{three_vendor}"></script>',
-            built_text,
-            count=1,
-        )
-        built_html.write_text(patched, encoding="utf-8")
-
     meta_probes = extract_meta_probes(raw)
     if meta_probes:
         probes = meta_probes
@@ -760,6 +761,8 @@ def verify_target(
             cdp = None
 
         for p in probes:
+            if 'data-motion-model=' in raw:
+                p["dump_dom"] = True
             png_path = target_dir / f"shot-{p['name']}.png"
             url = f"file://{built_html.resolve()}?{p['query']}"
             if cdp is not None:
