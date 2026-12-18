@@ -53,6 +53,32 @@ doctrine. Do not add a device admission gate.
 Use `scripts/phone_proof.py` for Android device inventory and screenshots.
 Do not hand-compose a display capture when the helper owns it.
 
+## PhoneLab CLI discovery (`phonelab`)
+
+When `phonelab` is available on `PATH` (`command -v phonelab`), use it as the
+shared Android lab runner for cooperative locks, foldable capture/video/SSIM,
+driver/APK verification, thermal/fault gates, modal dismissal, and trails. Pass
+`--device <tag-or-codename>`, `--model "<model>"`, or `--serial <serial>` when
+multiple devices are attached, `--json` for structured output, and never copy
+raw serials into public proof.
+
+| Command | Purpose |
+| --- | --- |
+| `phonelab lock status\|acquire\|renew\|release` | Check or hold cooperative exclusive device locks (with busy-process guard) |
+| `phonelab stage-driver <path> [--dest run-as --package <pkg>]` | Verify 16 KiB ELF `PT_LOAD` alignment and SHA-256 when staging `.so`/`.apk`/`.adpkg.zip` |
+| `phonelab check-maps <package> <lib_pattern>` | Inspect `/proc/<pid>/maps` for the expected driver `.so` and fallback detection |
+| `phonelab verify-apk <package> [--expected-sha256 <hex>]` | Verify installed `pm path` APK SHA-256 against the built artifact |
+| `phonelab vitals --wait-cool <tempC>` | Gate on SoC cooldown and collect thermal, power, frame, and devfreq vitals |
+| `phonelab faults snapshot\|diff\|check-gpu\|wrap` | Run preflight GPU wedge checks and diff `logcat`/dropbox/kernel/PVR fault snapshots |
+| `phonelab capture --assert-nonblack [--display active]` | Capture PNGs with multi-display prefix stripping and blank/black-frame rejection |
+| `phonelab record [--duration <s> --display active]` | Record a verified `screenrecord` MP4 (`ffprobe` + non-black keyframe PNG) |
+| `phonelab ssim <pathA> <pathB> [--min-ssim 0.95]` | Compare stills or frame directories with phase-matched luminance SSIM |
+| `phonelab dismiss-modals [--anr-action close\|wait]` | Detect and dismiss blocking system, 16 KiB, legacy SDK, or ANR dialogs |
+| `phonelab trail record\|replay` | Record a deterministic journey trail once and replay it across runs |
+
+Run `phonelab <command> --help` for full flags. Keep `scripts/phone_proof.py`
+and Pixel Use rules intact when `phonelab` is absent or for Pixel Use slices.
+
 ## Run the loop
 
 1. Read the target repo's `AGENTS.md` and device route. Confirm the exact
