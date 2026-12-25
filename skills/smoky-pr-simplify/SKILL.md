@@ -1,6 +1,6 @@
 ---
 name: smoky-pr-simplify
-description: Simplify an implementation to its smallest complete change before PR review or after substantial repairs. Reconsider responsibilities, state, compatibility paths and test value across the selected diff.
+description: Simplify an implementation to its smallest complete change and run pre-PR hygiene before opening, pushing, or re-reviewing a pull request or after substantial repairs. Reconsider responsibilities, state, compatibility paths, additive test value, scope discipline, and public-text hygiene across the selected diff.
 ---
 
 # Simplify a proposed change
@@ -65,6 +65,25 @@ production caller. Static and slow tests can protect real contracts. Before
 consolidating or removing tests, briefly map each affected distinct failure
 contract to its retained test or other proof in the existing task or PR
 evidence. Preserve the strength of the assertions that remain.
+
+## Pre-PR hygiene and automated-merge readiness
+
+Before pushing or opening a pull request, run one short hygiene pass over the
+final diff, commit messages, PR title, and PR body:
+
+- **Scope discipline:** Keep routine bugfixes, performance passes, and docs
+  cleanups out of unrelated protected, workflow, config, or package-entrypoint
+  files. Split unrelated edits into a separate PR instead of piggybacking them
+  onto a low-risk slice.
+- **Additive test proof:** For source changes that preserve external behavior
+  (bugfixes, internal refactors, performance optimizations), include a real,
+  non-tautological additive test assertion covering the changed path instead of
+  leaving tests untouched or unnecessarily rewriting existing assertions.
+- **Public-text hygiene:** On public repositories, scrub commit messages, PR
+  title, PR body, and added code comments for internal hostnames, private
+  repository names, internal sprint or lane identifiers, and credentials.
+- **Release metadata:** Include the required changeset or release note entry
+  when the target repository enforces one.
 
 ## Verify and hand back
 
