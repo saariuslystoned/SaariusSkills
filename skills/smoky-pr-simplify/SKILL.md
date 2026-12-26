@@ -58,8 +58,10 @@ For each added or changed test group, name the observable failure or independent
 contract it protects and why existing proof misses it. Preserve distinct
 ordering, cancellation, restart, rejection, upgrade and consumer risks.
 
-Consolidate duplicated setup and same-contract assertions into an existing
-suite where possible. Challenge tests that repeat a mock's supplied behavior,
+Consolidate duplicated setup and same-contract assertions only when the PR is
+already refactoring that suite; for routine bugfix or behavior-preserving PRs,
+prefer a net-new leaf test file or a standalone `test(...)` block over editing
+existing test bodies. Challenge tests that repeat a mock's supplied behavior,
 assert incidental implementation shape or require production hooks with no
 production caller. Static and slow tests can protect real contracts. Before
 consolidating or removing tests, briefly map each affected distinct failure
@@ -78,10 +80,15 @@ final diff, commit messages, PR title, and PR body:
 - **Additive test proof:** For source changes that preserve external behavior
   (bugfixes, internal refactors, performance optimizations), include a real,
   non-tautological additive test assertion covering the changed path instead of
-  leaving tests untouched or unnecessarily rewriting existing assertions.
+  leaving tests untouched or rewriting existing assertions. Prefer a net-new
+  leaf test file or a standalone `test(...)` block (plus any `import {` name it
+  needs) over inserting `const`/`let`/`function` declarations or helper setup
+  inside existing test bodies, so additive-only test gates treat the diff as
+  purely additive rather than an existing-test modification.
 - **Public-text hygiene:** On public repositories, scrub commit messages, PR
   title, PR body, and added code comments for internal hostnames, private
-  repository names, internal sprint or lane identifiers, and credentials.
+  repository names, internal sprint or lane identifiers, credentials, and
+  unsolicited generated-tool attribution footers or trailers.
 - **Release metadata:** Include the required changeset or release note entry
   when the target repository enforces one.
 
